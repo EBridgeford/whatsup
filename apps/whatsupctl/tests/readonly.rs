@@ -15,7 +15,14 @@ use common::{Temp, query, run, run_with, seeded, snapshot};
 const COMMANDS: &[&[&str]] = &[
     &["upcoming"],
     &["upcoming", "--json"],
-    &["upcoming", "--hours", "4", "--include-cancelled"],
+    &["upcoming", "--hours", "4", "--limit", "2"],
+    &[
+        "upcoming",
+        "--after",
+        "2026-12-15T21:00:00Z",
+        "--hours",
+        "6",
+    ],
     &["list"],
     &["list", "--json"],
     &[
@@ -25,6 +32,13 @@ const COMMANDS: &[&[&str]] = &[
         "--to",
         "2026-12-31",
         "--include-cancelled",
+    ],
+    &[
+        "list",
+        "--account",
+        "me@example.com",
+        "--calendar",
+        "primary",
     ],
     &["search", "retro"],
     &["search", "%", "--json"],
@@ -38,23 +52,47 @@ const COMMANDS: &[&[&str]] = &[
     ],
     &["show", "me@example.com", "primary", "e1"],
     &["show", "me@example.com", "work", "e6", "--json"],
-    &["pending"],
-    &["pending", "--json"],
-    &["pending", "--lead", "5h"],
+    &["changes"],
+    &["changes", "--json"],
+    &["changes", "--limit", "2", "--type", "event.added"],
+    &["changes", "--account", "me@example.com"],
+    &["calendars"],
+    &["calendars", "--json"],
     &["accounts"],
     &["accounts", "--json"],
     &["status"],
     &["status", "--json"],
 ];
 
-/// Run every command, plus one failing query and the two commands that need no
-/// profile.
+/// The only stderr text a successful command may write: the paging positions.
+fn progress_only(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .all(|line| line.starts_with("cursor=") || line.starts_with("next_after="))
+}
+
+/// Run every command, follow a cursor, then run one failing query and the commands
+/// that need no profile.
 fn execute_all(temp: &Temp) {
     for args in COMMANDS {
         let result = query(temp, args);
         assert_eq!(result.status, 0, "{args:?}: {}", result.stderr);
-        assert!(result.stderr.is_empty(), "{args:?}: {}", result.stderr);
+        assert!(progress_only(&result.stderr), "{args:?}: {}", result.stderr);
     }
+    // Following the feed is a read too.
+    let first = query(temp, &["changes", "--limit", "1"]);
+    assert_eq!(first.status, 0, "{}", first.stderr);
+    let cursor = first
+        .stderr
+        .trim_end()
+        .strip_prefix("cursor=")
+        .and_then(|line| line.split_once(" has_more="))
+        .map(|(cursor, _)| cursor.to_owned())
+        .expect("changes prints its cursor on stderr");
+    let followed = query(temp, &["changes", "--after", &cursor]);
+    assert_eq!(followed.status, 0, "{}", followed.stderr);
+    assert!(progress_only(&followed.stderr), "{}", followed.stderr);
+
     let missing = query(temp, &["show", "me@example.com", "primary", "nope"]);
     assert_eq!(missing.status, 1);
     assert!(missing.stderr.starts_with("whatsupctl: no event "));
@@ -64,7 +102,7 @@ fn execute_all(temp: &Temp) {
     assert_eq!(run(&["--version"]).status, 0);
 }
 
-/// The whole profile, file by file. SQLite's `-shm` WAL index is shared memory, not
+/// The whole profile, file by file. SQLite's -shm WAL index is shared memory, not
 /// database content: every connection that attaches to a WAL database rewrites its
 /// read-mark slots (the read-only binary included), so its bytes cannot take part in a
 /// byte-identity check. Everything else must not move: the same files, the same bytes
@@ -184,8 +222,11 @@ fn the_sources_never_mention_writing_or_the_network() {
     assert_eq!(files, 4, "expected main.rs, args.rs, clock.rs and run.rs");
     for forbidden in [
         "Store::open",
-        "mark_notified",
         "apply_sync",
+        "record_sync",
+        "remove_account",
+        "prune(",
+        "put_account",
         "secrets",
         "ureq",
     ] {

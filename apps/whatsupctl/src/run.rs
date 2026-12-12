@@ -1,8 +1,8 @@
 //! Query execution: the imperative shell around [`whatsup_store::Reader`].
 //!
-//! Which events a window holds, which are due for a reminder and how an event is
-//! rendered are decisions of `whatsup_core`; this module only opens the profile,
-//! reads the clock and prints.
+//! Which events a window holds, which start after a cursor and how an event or a
+//! change is rendered are decisions of `whatsup_core`; this module only opens the
+//! profile, reads the clock and prints.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use whatsup_core::event::{Event, EventKey, Status};
-use whatsup_core::remind::{self, RemindPolicy};
+use whatsup_core::feed::FeedRow;
 use whatsup_core::render;
 use whatsup_core::time::{self, Offsets};
+use whatsup_core::upcoming;
 use whatsup_store::{Reader, SyncState};
 
 use crate::args::{Command, Globals, NAME, USAGE};
@@ -27,6 +28,9 @@ const LIST_SPAN: i64 = 7 * 86_400;
 const SEARCH_BACK: i64 = 30 * 86_400;
 /// How far after `now` the default `search` window ends, in seconds.
 const SEARCH_FORWARD: i64 = 366 * 86_400;
+/// Two days either side of an `upcoming` range, so an all-day event whose local
+/// midnight sits far from its floating date is still read from the cache.
+const UPCOMING_PAD: i64 = 2 * 86_400;
 
 /// The keys `show` prints, in the order it prints them.
 const SHOW_FIELDS: [&str; 16] = [
@@ -61,20 +65,62 @@ pub fn run(command: Command) -> Result<()> {
         }
         Command::Upcoming {
             globals,
+            after,
             hours,
+            limit,
             json,
-            include_cancelled,
         } => {
             let shell = Shell::open(&globals)?;
-            let to = shell.now.saturating_add(hours.saturating_mul(3_600));
-            let events = shell.reader.events_between(shell.now, to, None)?;
-            shell.print_events(&events, include_cancelled, json);
+            let after = match after.as_deref() {
+                Some(text) => time::parse_rfc3339(text)?,
+                None => shell.now.saturating_sub(1),
+            };
+            let until = shell.now.saturating_add(hours.saturating_mul(3_600));
+            if after >= until {
+                return Err(format!(
+                    "--after must be before the end of the window, which is now plus {hours} hours ({})",
+                    time::format_rfc3339_utc(until)
+                )
+                .into());
+            }
+            let events = shell.reader.events_between(
+                after.saturating_sub(UPCOMING_PAD),
+                until.saturating_add(UPCOMING_PAD),
+                None,
+            )?;
+            let page = upcoming::starting(&events, after, until, limit, &shell.clock);
+            if json {
+                let documents: Vec<Value> = page
+                    .events
+                    .iter()
+                    .map(|event| render::event_json(event, &shell.clock, false))
+                    .collect();
+                println!(
+                    "{}",
+                    json!({
+                        "events": documents,
+                        "after": time::format_rfc3339_utc(after),
+                        "until": time::format_rfc3339_utc(until),
+                        "next_after": time::format_rfc3339_utc(page.next_after),
+                        "truncated": page.truncated,
+                    })
+                );
+            } else {
+                for event in &page.events {
+                    println!("{}", safe_line(&render::event_line(event, &shell.clock)));
+                }
+                if page.truncated {
+                    eprintln!("next_after={}", time::format_rfc3339_utc(page.next_after));
+                }
+            }
             Ok(())
         }
         Command::List {
             globals,
             from,
             to,
+            account,
+            calendar,
             json,
             include_cancelled,
         } => {
@@ -88,7 +134,13 @@ pub fn run(command: Command) -> Result<()> {
                 None => shell.now.saturating_add(LIST_SPAN),
             };
             let events = shell.reader.events_between(start, end, None)?;
-            shell.print_events(&events, include_cancelled, json);
+            shell.print_events(
+                &events,
+                account.as_deref(),
+                calendar.as_deref(),
+                include_cancelled,
+                json,
+            );
             Ok(())
         }
         Command::Search {
@@ -109,7 +161,7 @@ pub fn run(command: Command) -> Result<()> {
                 None => shell.now.saturating_add(SEARCH_FORWARD),
             };
             let events = shell.reader.events_between(start, end, Some(&text))?;
-            shell.print_events(&events, include_cancelled, json);
+            shell.print_events(&events, None, None, include_cancelled, json);
             Ok(())
         }
         Command::Show {
@@ -138,21 +190,66 @@ pub fn run(command: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::Pending {
+        Command::Changes {
             globals,
-            lead,
+            after,
+            limit,
+            types,
+            account,
             json,
         } => {
             let shell = Shell::open(&globals)?;
-            let default = RemindPolicy::default();
-            let policy = RemindPolicy {
-                lead: lead.unwrap_or(default.lead),
-                ..default
-            };
-            let events = shell.reader.all_events()?;
-            let notified = shell.reader.notified()?;
-            let due = remind::due(&events, &notified, shell.now, &policy, &shell.clock);
-            shell.print_events(&due, false, json);
+            let page =
+                shell
+                    .reader
+                    .changes(after.as_deref(), limit, &types, account.as_deref())??;
+            if json {
+                let documents: Vec<Value> = page
+                    .rows
+                    .iter()
+                    .map(|row| render::change_json(row, &page.feed, &shell.clock))
+                    .collect();
+                println!(
+                    "{}",
+                    json!({
+                        "changes": documents,
+                        "cursor": page.cursor,
+                        "has_more": page.has_more,
+                    })
+                );
+            } else {
+                for row in &page.rows {
+                    println!("{}", change_line(row, &shell.clock));
+                }
+                eprintln!("cursor={} has_more={}", page.cursor, page.has_more);
+            }
+            Ok(())
+        }
+        Command::Calendars { globals, json } => {
+            let shell = Shell::open(&globals)?;
+            let calendars = shell.reader.calendars()?;
+            if json {
+                let documents: Vec<Value> = calendars
+                    .iter()
+                    .map(|(account, calendar)| {
+                        json!({
+                            "account": account,
+                            "id": calendar.id,
+                            "name": calendar.name,
+                        })
+                    })
+                    .collect();
+                println!("{}", json!({ "calendars": documents }));
+            } else {
+                for (account, calendar) in &calendars {
+                    println!(
+                        "{}\t{}\t{}",
+                        plain(account),
+                        plain(&calendar.id),
+                        plain(&calendar.name)
+                    );
+                }
+            }
             Ok(())
         }
         Command::Accounts { globals, json } => {
@@ -203,9 +300,21 @@ impl Shell {
     }
 
     /// Events as tab-separated lines or one `{"events": [...]}` document.
-    fn print_events(&self, events: &[Event], include_cancelled: bool, json: bool) {
+    ///
+    /// `account` and `calendar` narrow the set when they are given; cancelled events
+    /// stay out unless `include_cancelled` is set.
+    fn print_events(
+        &self,
+        events: &[Event],
+        account: Option<&str>,
+        calendar: Option<&str>,
+        include_cancelled: bool,
+        json: bool,
+    ) {
         let visible: Vec<&Event> = events
             .iter()
+            .filter(|event| account.is_none_or(|wanted| wanted == event.key.account))
+            .filter(|event| calendar.is_none_or(|wanted| wanted == event.key.calendar))
             .filter(|event| include_cancelled || event.status != Status::Cancelled)
             .collect();
         if json {
@@ -222,7 +331,64 @@ impl Shell {
     }
 }
 
-/// `status`: last sync, outcome, message and recorded event count per account.
+/// One feed row as the tab separated text line of `changes`.
+///
+/// `seq`, local recording time, type, account, calendar, id, local start and either
+/// the event's title or the change's message. A change without an event leaves those
+/// four fields empty.
+fn change_line(row: &FeedRow, offsets: &dyn Offsets) -> String {
+    let change = &row.change;
+    let (calendar, id, start, text) = match &change.event {
+        Some(event) => (
+            event.key.calendar.clone(),
+            event.key.id.clone(),
+            start_local(event, offsets),
+            title_text(event),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            change.message.clone(),
+        ),
+    };
+    [
+        row.seq.to_string(),
+        time::format_local(row.at, offsets),
+        change.kind.as_str().to_owned(),
+        change.account.clone(),
+        calendar,
+        id,
+        start,
+        text,
+    ]
+    .iter()
+    .map(|field| plain(field))
+    .collect::<Vec<String>>()
+    .join("\t")
+}
+
+/// The local start of `event`: `YYYY-MM-DD HH:MM`, or the floating date of an all-day
+/// event.
+fn start_local(event: &Event, offsets: &dyn Offsets) -> String {
+    if event.all_day {
+        time::format_date(event.start)
+    } else {
+        time::format_local(event.start, offsets)
+    }
+}
+
+/// The event's title, with `(no title)` standing in for an empty one.
+fn title_text(event: &Event) -> String {
+    if event.title.is_empty() {
+        "(no title)".to_owned()
+    } else {
+        event.title.clone()
+    }
+}
+
+/// `status`: last sync, outcome, message and recorded event count per account, plus
+/// the database's feed id in the JSON form.
 fn status(shell: &Shell, json: bool) -> Result<()> {
     let accounts = shell.reader.accounts()?;
     let states = shell.reader.sync_states()?;
@@ -250,8 +416,14 @@ fn status(shell: &Shell, json: bool) -> Result<()> {
                 }),
             })
             .collect();
-        let now = time::format_rfc3339_utc(shell.now);
-        println!("{}", json!({ "accounts": documents, "now": now }));
+        println!(
+            "{}",
+            json!({
+                "accounts": documents,
+                "feed": shell.reader.feed()?,
+                "now": time::format_rfc3339_utc(shell.now),
+            })
+        );
         return Ok(());
     }
     for account in &accounts {

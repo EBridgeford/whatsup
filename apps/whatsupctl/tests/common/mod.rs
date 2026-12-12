@@ -1,4 +1,4 @@
-//! Shared fixtures for the `whatsupctl` integration tests: throwaway profiles under
+//! Shared fixtures for the whatsupctl integration tests: throwaway profiles under
 //! the system temp dir, a seeded event set and a runner for the real binary.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -11,20 +11,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use whatsup_core::event::{Calendar, Event, EventKey, NotifiedKey, Response, Status};
-use whatsup_core::sync::SyncPlan;
+use whatsup_core::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
+use whatsup_core::sync::reconcile;
 use whatsup_store::{Account, AccountKind, Store, SyncState};
 
 /// The binary under test.
 pub const BIN: &str = env!("CARGO_BIN_EXE_whatsupctl");
 
-/// The `--now` the fixtures are laid out around: 2026-12-15T20:00:00Z.
+/// The --now the fixtures are laid out around: 2026-12-15T20:00:00Z.
 pub const NOW: &str = "2026-12-15T20:00:00Z";
 
 /// The account all the Google fixtures belong to.
 pub const ME: &str = "me@example.com";
 /// The CalDAV account.
-pub const FASTMAIL: &str = "fastmail";
+pub const CALDAV: &str = "caldav@example.com";
+/// The CalDAV account's server.
+pub const CALDAV_URL: &str = "https://caldav.example.com";
 
 /// A throwaway base directory, removed on drop.
 pub struct Temp {
@@ -32,7 +34,7 @@ pub struct Temp {
 }
 
 impl Temp {
-    /// A new directory `whatsup-ctl-<name>-<pid>-<nanos>` under the temp dir.
+    /// A new directory whatsup-ctl-<name>-<pid>-<nanos> under the temp dir.
     pub fn new(name: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -49,7 +51,7 @@ impl Temp {
         &self.base
     }
 
-    /// The profile directory inside it; it exists only once a [`Store`] has run.
+    /// The profile directory inside it; it exists only once a Store has run.
     pub fn profile(&self) -> PathBuf {
         self.base.join("profile")
     }
@@ -73,14 +75,7 @@ pub struct Run {
     pub stderr: String,
 }
 
-impl Run {
-    /// The exit code.
-    pub fn code(&self) -> i32 {
-        self.status
-    }
-}
-
-/// Run the binary with `TZ=UTC` and a controlled environment.
+/// Run the binary with TZ=UTC and a controlled environment.
 pub fn run(args: &[&str]) -> Run {
     run_with(args, "UTC", &[])
 }
@@ -95,7 +90,7 @@ pub fn run_with(args: &[&str], tz: &str, envs: &[(&str, &str)]) -> Run {
     finish(command.output().unwrap())
 }
 
-/// Run the binary with the usual profile, `--now` and extra arguments.
+/// Run the binary with the usual profile, --now and extra arguments.
 pub fn query(temp: &Temp, tail: &[&str]) -> Run {
     let profile = temp.profile_arg();
     let mut args = vec!["--profile", profile.as_str(), "--now", NOW];
@@ -168,18 +163,6 @@ pub fn titled(account: &str, calendar: &str, id: &str, start: i64, end: i64, tit
     event
 }
 
-/// A reminder dedup key.
-pub fn note(account: &str, calendar: &str, id: &str, start: i64) -> NotifiedKey {
-    NotifiedKey {
-        key: EventKey {
-            account: account.to_owned(),
-            calendar: calendar.to_owned(),
-            id: id.to_owned(),
-        },
-        start,
-    }
-}
-
 /// A sync state.
 pub fn state(account: &str, at: i64, ok: bool, message: &str, events: i64) -> SyncState {
     SyncState {
@@ -196,21 +179,48 @@ pub fn at(text: &str) -> i64 {
     whatsup_core::time::parse_rfc3339(text).unwrap()
 }
 
+/// The window every fixture fetch covers: wide enough to hold the seeded events.
+pub fn window() -> Window {
+    Window {
+        start: at("2026-01-01T00:00:00Z"),
+        end: at("2029-01-01T00:00:00Z"),
+    }
+}
+
+/// Plan one sync of account_name from what a fetch returned, then apply it.
+pub fn sync(
+    store: &mut Store,
+    account_name: &str,
+    calendars: &[Calendar],
+    events: Vec<Event>,
+    state: SyncState,
+) {
+    let fetched = Fetched {
+        calendars: calendars.to_vec(),
+        incomplete: Vec::new(),
+        events,
+        warnings: Vec::new(),
+    };
+    let stored = store.all_events().unwrap();
+    let plan = reconcile(&stored, &fetched, account_name, window());
+    store
+        .apply_sync(account_name, calendars, &plan, &state)
+        .unwrap();
+}
+
 /// The fixture set every command test reads:
 ///
-/// - `me@example.com` (google), calendars `primary` and `work`
-/// - `fastmail` (caldav, https://caldav.example.com), calendar `personal`
+/// - me@example.com (google), calendars primary and work
+/// - caldav@example.com (caldav, https://caldav.example.com), calendar personal
 /// - timed, all-day, cancelled, declined, unicode and control-character events, one
-///   in the past only `search` reaches, and one reminder already shown.
+///   in the past only search reaches.
 ///
 /// Returns the temp directory holding the seeded profile.
 pub fn seeded(name: &str) -> Temp {
     let temp = Temp::new(name);
     let mut store = Store::open(&temp.profile()).unwrap();
     store.put_account(&account(ME)).unwrap();
-    store
-        .put_account(&caldav(FASTMAIL, "https://caldav.example.com"))
-        .unwrap();
+    store.put_account(&caldav(CALDAV, CALDAV_URL)).unwrap();
 
     let mut standup = titled(
         ME,
@@ -308,78 +318,52 @@ pub fn seeded(name: &str) -> Temp {
         "Far future",
     );
 
-    let mut warned = titled(
+    let mut review = titled(
         ME,
         "work",
         "e10",
         at("2026-12-15T20:15:00Z"),
         at("2026-12-15T20:45:00Z"),
-        "Already warned",
+        "Design review",
     );
-    warned.location = "Room 2".to_owned();
+    review.location = "Room 2".to_owned();
 
     let mut lunch = titled(
-        FASTMAIL,
+        CALDAV,
         "personal",
         "f1",
         at("2026-12-15T20:30:00Z"),
         at("2026-12-15T21:30:00Z"),
-        "Fastmail lunch",
+        "Team lunch",
     );
     lunch.location = "Café".to_owned();
 
-    store
-        .apply_sync(
-            ME,
-            &[calendar("primary", "Primary"), calendar("work", "Work")],
-            &SyncPlan {
-                upsert: vec![
-                    standup.clone(),
-                    offsite,
-                    cancelled,
-                    declined,
-                    unicode,
-                    nasty,
-                    past,
-                    ancient,
-                    future,
-                    warned.clone(),
-                ],
-                delete: Vec::new(),
-            },
-            &state(ME, at("2026-12-15T19:00:00Z"), true, "ok", 10),
-        )
-        .unwrap();
-    store
-        .apply_sync(
-            FASTMAIL,
-            &[calendar("personal", "Personal")],
-            &SyncPlan {
-                upsert: vec![lunch],
-                delete: Vec::new(),
-            },
-            &state(
-                FASTMAIL,
-                at("2026-12-15T18:30:00Z"),
-                false,
-                "sign-in is needed again: token expired",
-                1,
-            ),
-        )
-        .unwrap();
-    store
-        .mark_notified(
-            &[
-                note(ME, "primary", "e1", standup.start),
-                note(ME, "work", "e10", warned.start),
-            ],
-            at("2026-12-15T18:45:00Z"),
-        )
-        .unwrap();
+    sync(
+        &mut store,
+        ME,
+        &[calendar("primary", "Primary"), calendar("work", "Work")],
+        vec![
+            standup, offsite, cancelled, declined, unicode, nasty, past, ancient, future, review,
+        ],
+        state(ME, at("2026-12-15T19:00:00Z"), true, "ok", 10),
+    );
+    sync(
+        &mut store,
+        CALDAV,
+        &[calendar("personal", "Personal")],
+        vec![lunch],
+        state(
+            CALDAV,
+            at("2026-12-15T18:30:00Z"),
+            false,
+            "sign-in is needed again: token expired",
+            1,
+        ),
+    );
     temp
 }
 
-/// Every file under `root`, keyed by relative path, with length, content hash and
+/// Every file under root, keyed by relative path, with length, content hash and
 /// modification time.
 pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64, SystemTime)> {
     use std::collections::hash_map::DefaultHasher;
@@ -408,30 +392,22 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64, SystemTime)> {
     }
     files
 }
+
 /// A one-calendar Google account for the small window-edge fixtures.
 fn simple_store(temp: &Temp, events: Vec<Event>) {
     let mut store = Store::open(&temp.profile()).unwrap();
     store.put_account(&account(ME)).unwrap();
-    store
-        .apply_sync(
-            ME,
-            &[calendar("c", "C")],
-            &SyncPlan {
-                upsert: events.clone(),
-                delete: Vec::new(),
-            },
-            &state(
-                ME,
-                at("2026-12-15T19:00:00Z"),
-                true,
-                "ok",
-                events.len() as i64,
-            ),
-        )
-        .unwrap();
+    let count = events.len() as i64;
+    sync(
+        &mut store,
+        ME,
+        &[calendar("c", "C")],
+        events,
+        state(ME, at("2026-12-15T19:00:00Z"), true, "ok", count),
+    );
 }
 
-/// Events that pin down the edges of `upcoming`'s window around `NOW`: one that ended
+/// Events that pin down the edges of upcoming's window around NOW: one that ended
 /// exactly at now, one that starts exactly at now, a zero-length one, and one two
 /// hours out.
 pub fn edge_profile(name: &str) -> Temp {

@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::{account_only, query, run, seeded};
+use common::{CALDAV, ME, account_only, query, run, seeded};
 
-/// Run `args` with the fixture profile and assert the exact outcome.
+/// Run args with the fixture profile and assert the exact outcome.
 fn expect(temp: &common::Temp, args: &[&str], stdout: &str, stderr: &str, status: i32) {
     let result = query(temp, args);
     assert_eq!(
@@ -21,13 +21,14 @@ fn expect(temp: &common::Temp, args: &[&str], stdout: &str, stderr: &str, status
 #[test]
 fn upcoming_text_is_one_line_per_event() {
     let temp = seeded("upcoming-text");
+    // Start-paged: the Standup that began at 19:00 is not repeated, the cancelled
+    // event is out, and the all-day Offsite starts after the window.
     expect(
         &temp,
         &["upcoming"],
         "\
-2026-12-15 19:00\t2026-12-15 21:00\tStandup\tRoom 1\tme@example.com\tprimary\te1
-2026-12-15 20:15\t2026-12-15 20:45\tAlready warned\tRoom 2\tme@example.com\twork\te10
-2026-12-15 20:30\t2026-12-15 21:30\tFastmail lunch\tCafé\tfastmail\tpersonal\tf1
+2026-12-15 20:15\t2026-12-15 20:45\tDesign review\tRoom 2\tme@example.com\twork\te10
+2026-12-15 20:30\t2026-12-15 21:30\tTeam lunch\tCafé\tcaldav@example.com\tpersonal\tf1
 2026-12-15 23:00\t2026-12-15 23:30\tDeclined meeting\t\tme@example.com\twork\te4
 2026-12-16 01:00\t2026-12-16 02:00\tCafé ☕ 会議\tZoom\tme@example.com\twork\te5
 2026-12-16 03:00\t2026-12-16 04:00\tTab here Line  ESC[31mred\tLoc with newline\tme@example.com\twork\te6
@@ -43,8 +44,7 @@ fn upcoming_json_is_one_document() {
     expect(
         &temp,
         &["upcoming", "--json"],
-        "{\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-15T21:00:00Z\",\"end_local\":\"2026-12-15 21:00\",\"id\":\"e1\",\"location\":\"Room 1\",\"response\":\"accepted\",\"start\":\"2026-12-15T19:00:00Z\",\"start_local\":\"2026-12-15 19:00\",\"status\":\"confirmed\",\"title\":\"Standup\",\"uid\":\"e1@example.com\",\"url\":\"https://calendar.example.com/e1\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T20:45:00Z\",\"end_local\":\"2026-12-15 20:45\",\"id\":\"e10\",\"location\":\"Room 2\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:15:00Z\",\"start_local\":\"2026-12-15 20:15\",\"status\":\"confirmed\",\"title\":\"Already warned\",\"uid\":\"e10@example.com\",\"url\":\"\"},{\"account\":\"fastmail\",\"all_day\":false,\"busy\":true,\"calendar\":\"personal\",\"end\":\"2026-12-15T21:30:00Z\",\"end_local\":\"2026-12-15 21:30\",\"id\":\"f1\",\"location\":\"Café\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:30:00Z\",\"start_local\":\"2026-12-15 20:30\",\"status\":\"confirmed\",\"title\":\"Fastmail lunch\",\"uid\":\"f1@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T23:30:00Z\",\"end_local\":\"2026-12-15 23:30\",\"id\":\"e4\",\"location\":\"\",\"response\":\"declined\",\"start\":\"2026-12-15T23:00:00Z\",\"start_local\":\"2026-12-15 23:00\",\"status\":\"confirmed\",\"title\":\"Declined meeting\",\"uid\":\"e4@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T02:00:00Z\",\"end_local\":\"2026-12-16 02:00\",\"id\":\"e5\",\"location\":\"Zoom\",\"response\":\"accepted\",\"start\":\"2026-12-16T01:00:00Z\",\"start_local\":\"2026-12-16 01:00\",\"status\":\"confirmed\",\"title\":\"Café ☕ 会議\",\"uid\":\"e5@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T04:00:00Z\",\"end_local\":\"2026-12-16 04:00\",\"id\":\"e6\",\"location\":\"Loc\\twith\\nnewline\",\"response\":\"accepted\",\"start\":\"2026-12-16T03:00:00Z\",\"start_local\":\"2026-12-16 03:00\",\"status\":\"confirmed\",\"title\":\"Tab\\there\\nLine\\r\\nESC\\u001b[31mred\",\"uid\":\"e6@example.com\",\"url\":\"\"}]}
-",
+        "{\"after\":\"2026-12-15T19:59:59Z\",\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T20:45:00Z\",\"end_local\":\"2026-12-15 20:45\",\"id\":\"e10\",\"location\":\"Room 2\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:15:00Z\",\"start_local\":\"2026-12-15 20:15\",\"status\":\"confirmed\",\"title\":\"Design review\",\"uid\":\"e10@example.com\",\"url\":\"\"},{\"account\":\"caldav@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"personal\",\"end\":\"2026-12-15T21:30:00Z\",\"end_local\":\"2026-12-15 21:30\",\"id\":\"f1\",\"location\":\"Café\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:30:00Z\",\"start_local\":\"2026-12-15 20:30\",\"status\":\"confirmed\",\"title\":\"Team lunch\",\"uid\":\"f1@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T23:30:00Z\",\"end_local\":\"2026-12-15 23:30\",\"id\":\"e4\",\"location\":\"\",\"response\":\"declined\",\"start\":\"2026-12-15T23:00:00Z\",\"start_local\":\"2026-12-15 23:00\",\"status\":\"confirmed\",\"title\":\"Declined meeting\",\"uid\":\"e4@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T02:00:00Z\",\"end_local\":\"2026-12-16 02:00\",\"id\":\"e5\",\"location\":\"Zoom\",\"response\":\"accepted\",\"start\":\"2026-12-16T01:00:00Z\",\"start_local\":\"2026-12-16 01:00\",\"status\":\"confirmed\",\"title\":\"Café ☕ 会議\",\"uid\":\"e5@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T04:00:00Z\",\"end_local\":\"2026-12-16 04:00\",\"id\":\"e6\",\"location\":\"Loc\\twith\\nnewline\",\"response\":\"accepted\",\"start\":\"2026-12-16T03:00:00Z\",\"start_local\":\"2026-12-16 03:00\",\"status\":\"confirmed\",\"title\":\"Tab\\there\\nLine\\r\\nESC\\u001b[31mred\",\"uid\":\"e6@example.com\",\"url\":\"\"}],\"next_after\":\"2026-12-16T20:00:00Z\",\"truncated\":false,\"until\":\"2026-12-16T20:00:00Z\"}\n",
         "",
         0,
     );
@@ -58,8 +58,8 @@ fn list_text_includes_the_all_day_event_last() {
         &["list"],
         "\
 2026-12-15 19:00\t2026-12-15 21:00\tStandup\tRoom 1\tme@example.com\tprimary\te1
-2026-12-15 20:15\t2026-12-15 20:45\tAlready warned\tRoom 2\tme@example.com\twork\te10
-2026-12-15 20:30\t2026-12-15 21:30\tFastmail lunch\tCafé\tfastmail\tpersonal\tf1
+2026-12-15 20:15\t2026-12-15 20:45\tDesign review\tRoom 2\tme@example.com\twork\te10
+2026-12-15 20:30\t2026-12-15 21:30\tTeam lunch\tCafé\tcaldav@example.com\tpersonal\tf1
 2026-12-15 23:00\t2026-12-15 23:30\tDeclined meeting\t\tme@example.com\twork\te4
 2026-12-16 01:00\t2026-12-16 02:00\tCafé ☕ 会議\tZoom\tme@example.com\twork\te5
 2026-12-16 03:00\t2026-12-16 04:00\tTab here Line  ESC[31mred\tLoc with newline\tme@example.com\twork\te6
@@ -76,11 +76,12 @@ fn list_json_shows_all_day_events_as_dates() {
     expect(
         &temp,
         &["list", "--json"],
-        "{\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-15T21:00:00Z\",\"end_local\":\"2026-12-15 21:00\",\"id\":\"e1\",\"location\":\"Room 1\",\"response\":\"accepted\",\"start\":\"2026-12-15T19:00:00Z\",\"start_local\":\"2026-12-15 19:00\",\"status\":\"confirmed\",\"title\":\"Standup\",\"uid\":\"e1@example.com\",\"url\":\"https://calendar.example.com/e1\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T20:45:00Z\",\"end_local\":\"2026-12-15 20:45\",\"id\":\"e10\",\"location\":\"Room 2\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:15:00Z\",\"start_local\":\"2026-12-15 20:15\",\"status\":\"confirmed\",\"title\":\"Already warned\",\"uid\":\"e10@example.com\",\"url\":\"\"},{\"account\":\"fastmail\",\"all_day\":false,\"busy\":true,\"calendar\":\"personal\",\"end\":\"2026-12-15T21:30:00Z\",\"end_local\":\"2026-12-15 21:30\",\"id\":\"f1\",\"location\":\"Café\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:30:00Z\",\"start_local\":\"2026-12-15 20:30\",\"status\":\"confirmed\",\"title\":\"Fastmail lunch\",\"uid\":\"f1@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T23:30:00Z\",\"end_local\":\"2026-12-15 23:30\",\"id\":\"e4\",\"location\":\"\",\"response\":\"declined\",\"start\":\"2026-12-15T23:00:00Z\",\"start_local\":\"2026-12-15 23:00\",\"status\":\"confirmed\",\"title\":\"Declined meeting\",\"uid\":\"e4@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T02:00:00Z\",\"end_local\":\"2026-12-16 02:00\",\"id\":\"e5\",\"location\":\"Zoom\",\"response\":\"accepted\",\"start\":\"2026-12-16T01:00:00Z\",\"start_local\":\"2026-12-16 01:00\",\"status\":\"confirmed\",\"title\":\"Café ☕ 会議\",\"uid\":\"e5@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T04:00:00Z\",\"end_local\":\"2026-12-16 04:00\",\"id\":\"e6\",\"location\":\"Loc\\twith\\nnewline\",\"response\":\"accepted\",\"start\":\"2026-12-16T03:00:00Z\",\"start_local\":\"2026-12-16 03:00\",\"status\":\"confirmed\",\"title\":\"Tab\\there\\nLine\\r\\nESC\\u001b[31mred\",\"uid\":\"e6@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":true,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-18\",\"end_local\":\"2026-12-18\",\"id\":\"e2\",\"location\":\"HQ\",\"response\":\"accepted\",\"start\":\"2026-12-17\",\"start_local\":\"2026-12-17\",\"status\":\"confirmed\",\"title\":\"Offsite\",\"uid\":\"e2@example.com\",\"url\":\"\"}]}\n",
+        "{\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-15T21:00:00Z\",\"end_local\":\"2026-12-15 21:00\",\"id\":\"e1\",\"location\":\"Room 1\",\"response\":\"accepted\",\"start\":\"2026-12-15T19:00:00Z\",\"start_local\":\"2026-12-15 19:00\",\"status\":\"confirmed\",\"title\":\"Standup\",\"uid\":\"e1@example.com\",\"url\":\"https://calendar.example.com/e1\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T20:45:00Z\",\"end_local\":\"2026-12-15 20:45\",\"id\":\"e10\",\"location\":\"Room 2\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:15:00Z\",\"start_local\":\"2026-12-15 20:15\",\"status\":\"confirmed\",\"title\":\"Design review\",\"uid\":\"e10@example.com\",\"url\":\"\"},{\"account\":\"caldav@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"personal\",\"end\":\"2026-12-15T21:30:00Z\",\"end_local\":\"2026-12-15 21:30\",\"id\":\"f1\",\"location\":\"Café\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:30:00Z\",\"start_local\":\"2026-12-15 20:30\",\"status\":\"confirmed\",\"title\":\"Team lunch\",\"uid\":\"f1@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-15T23:30:00Z\",\"end_local\":\"2026-12-15 23:30\",\"id\":\"e4\",\"location\":\"\",\"response\":\"declined\",\"start\":\"2026-12-15T23:00:00Z\",\"start_local\":\"2026-12-15 23:00\",\"status\":\"confirmed\",\"title\":\"Declined meeting\",\"uid\":\"e4@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T02:00:00Z\",\"end_local\":\"2026-12-16 02:00\",\"id\":\"e5\",\"location\":\"Zoom\",\"response\":\"accepted\",\"start\":\"2026-12-16T01:00:00Z\",\"start_local\":\"2026-12-16 01:00\",\"status\":\"confirmed\",\"title\":\"Café ☕ 会議\",\"uid\":\"e5@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"work\",\"end\":\"2026-12-16T04:00:00Z\",\"end_local\":\"2026-12-16 04:00\",\"id\":\"e6\",\"location\":\"Loc\\twith\\nnewline\",\"response\":\"accepted\",\"start\":\"2026-12-16T03:00:00Z\",\"start_local\":\"2026-12-16 03:00\",\"status\":\"confirmed\",\"title\":\"Tab\\there\\nLine\\r\\nESC\\u001b[31mred\",\"uid\":\"e6@example.com\",\"url\":\"\"},{\"account\":\"me@example.com\",\"all_day\":true,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-18\",\"end_local\":\"2026-12-18\",\"id\":\"e2\",\"location\":\"HQ\",\"response\":\"accepted\",\"start\":\"2026-12-17\",\"start_local\":\"2026-12-17\",\"status\":\"confirmed\",\"title\":\"Offsite\",\"uid\":\"e2@example.com\",\"url\":\"\"}]}\n",
         "",
         0,
     );
 }
+
 #[test]
 fn search_text_matches_the_description_and_percent_stays_literal() {
     let temp = seeded("search-text");
@@ -99,8 +100,7 @@ fn search_json_is_one_document() {
     expect(
         &temp,
         &["search", "retro", "--json"],
-        "{\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-01T11:00:00Z\",\"end_local\":\"2026-12-01 11:00\",\"id\":\"e7\",\"location\":\"Room 5\",\"response\":\"accepted\",\"start\":\"2026-12-01T10:00:00Z\",\"start_local\":\"2026-12-01 10:00\",\"status\":\"confirmed\",\"title\":\"Retrospective\",\"uid\":\"e7@example.com\",\"url\":\"\"}]}
-",
+        "{\"events\":[{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"end\":\"2026-12-01T11:00:00Z\",\"end_local\":\"2026-12-01 11:00\",\"id\":\"e7\",\"location\":\"Room 5\",\"response\":\"accepted\",\"start\":\"2026-12-01T10:00:00Z\",\"start_local\":\"2026-12-01 10:00\",\"status\":\"confirmed\",\"title\":\"Retrospective\",\"uid\":\"e7@example.com\",\"url\":\"\"}]}\n",
         "",
         0,
     );
@@ -119,7 +119,7 @@ fn show_text_prints_key_value_lines_with_the_description() {
     let temp = seeded("show-text");
     expect(
         &temp,
-        &["show", "me@example.com", "primary", "e1"],
+        &["show", ME, "primary", "e1"],
         "\
 account: me@example.com
 calendar: primary
@@ -148,7 +148,7 @@ fn show_json_carries_the_description() {
     let temp = seeded("show-json");
     expect(
         &temp,
-        &["show", "me@example.com", "primary", "e1", "--json"],
+        &["show", ME, "primary", "e1", "--json"],
         "{\"event\":{\"account\":\"me@example.com\",\"all_day\":false,\"busy\":true,\"calendar\":\"primary\",\"description\":\"Daily sync\",\"end\":\"2026-12-15T21:00:00Z\",\"end_local\":\"2026-12-15 21:00\",\"id\":\"e1\",\"location\":\"Room 1\",\"response\":\"accepted\",\"start\":\"2026-12-15T19:00:00Z\",\"start_local\":\"2026-12-15 19:00\",\"status\":\"confirmed\",\"title\":\"Standup\",\"uid\":\"e1@example.com\",\"url\":\"https://calendar.example.com/e1\"}}\n",
         "",
         0,
@@ -160,7 +160,7 @@ fn show_of_a_missing_key_exits_one() {
     let temp = seeded("show-missing");
     expect(
         &temp,
-        &["show", "me@example.com", "primary", "nope"],
+        &["show", ME, "primary", "nope"],
         "",
         "whatsupctl: no event me@example.com primary nope\n",
         1,
@@ -170,7 +170,7 @@ fn show_of_a_missing_key_exits_one() {
 #[test]
 fn show_prints_hostile_text_on_one_line() {
     let temp = seeded("show-hostile");
-    let result = query(&temp, &["show", "me@example.com", "work", "e6"]);
+    let result = query(&temp, &["show", ME, "work", "e6"]);
     assert_eq!(result.status, 0, "{}", result.stderr);
     // Every control character is gone: tabs, newlines, carriage returns and escapes.
     assert!(result.stdout.contains("title: TabhereLineESC[31mred\n"));
@@ -191,74 +191,55 @@ fn show_prints_hostile_text_on_one_line() {
 }
 
 #[test]
-fn pending_honours_notified_rows_and_the_lead() {
-    let temp = seeded("pending");
-    let lunch = "\
-2026-12-15 20:30\t2026-12-15 21:30\tFastmail lunch\tCafé\tfastmail\tpersonal\tf1
-";
-    // The default 75 minute lead: e10 was already warned about, e1 started too long
-    // ago, and the rest are outside the lead.
-    expect(&temp, &["pending"], lunch, "", 0);
-    expect(
-        &temp,
-        &["pending", "--json"],
-        "{\"events\":[{\"account\":\"fastmail\",\"all_day\":false,\"busy\":true,\"calendar\":\"personal\",\"end\":\"2026-12-15T21:30:00Z\",\"end_local\":\"2026-12-15 21:30\",\"id\":\"f1\",\"location\":\"Café\",\"response\":\"accepted\",\"start\":\"2026-12-15T20:30:00Z\",\"start_local\":\"2026-12-15 20:30\",\"status\":\"confirmed\",\"title\":\"Fastmail lunch\",\"uid\":\"f1@example.com\",\"url\":\"\"}]}\n",
-        "",
-        0,
-    );
-    // A ten minute lead is too short for anything: e10 is inside it but notified.
-    expect(&temp, &["pending", "--lead", "10m"], "", "", 0);
-    // Five hours reach e5; e10 stays out because it was already warned about.
-    expect(
-        &temp,
-        &["pending", "--lead", "5h"],
-        "\
-2026-12-15 20:30\t2026-12-15 21:30\tFastmail lunch\tCafé\tfastmail\tpersonal\tf1
-2026-12-16 01:00\t2026-12-16 02:00\tCafé ☕ 会議\tZoom\tme@example.com\twork\te5
-",
-        "",
-        0,
-    );
-}
-
-#[test]
 fn accounts_text_and_json() {
     let temp = seeded("accounts");
     expect(
         &temp,
         &["accounts"],
-        "fastmail\tcaldav\nme@example.com\tgoogle\n",
+        "caldav@example.com\tcaldav\nme@example.com\tgoogle\n",
         "",
         0,
     );
     expect(
         &temp,
         &["accounts", "--json"],
-        "{\"accounts\":[{\"kind\":\"caldav\",\"name\":\"fastmail\",\"url\":\"https://caldav.example.com\",\"username\":\"fastmail\"},{\"kind\":\"google\",\"name\":\"me@example.com\",\"url\":\"\",\"username\":\"me@example.com\"}]}\n",
+        "{\"accounts\":[{\"kind\":\"caldav\",\"name\":\"caldav@example.com\",\"url\":\"https://caldav.example.com\",\"username\":\"caldav@example.com\"},{\"kind\":\"google\",\"name\":\"me@example.com\",\"url\":\"\",\"username\":\"me@example.com\"}]}\n",
         "",
         0,
     );
 }
 
 #[test]
-fn status_text_and_json() {
+fn status_text_and_json_with_the_feed_id() {
     let temp = seeded("status");
     expect(
         &temp,
         &["status"],
         "\
-fastmail\t2026-12-15 18:30\tfailed\tsign-in is needed again: token expired\t1
+caldav@example.com\t2026-12-15 18:30\tfailed\tsign-in is needed again: token expired\t1
 me@example.com\t2026-12-15 19:00\tok\tok\t10
 ",
         "",
         0,
     );
-    expect(
-        &temp,
-        &["status", "--json"],
-        "{\"accounts\":[{\"account\":\"fastmail\",\"at\":\"2026-12-15T18:30:00Z\",\"events\":1,\"message\":\"sign-in is needed again: token expired\",\"ok\":false},{\"account\":\"me@example.com\",\"at\":\"2026-12-15T19:00:00Z\",\"events\":10,\"message\":\"ok\",\"ok\":true}],\"now\":\"2026-12-15T20:00:00Z\"}\n",
-        "",
-        0,
+    // The feed id is random per database, so the document is compared by value.
+    let result = query(&temp, &["status", "--json"]);
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    let document: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        document["accounts"],
+        serde_json::json!([
+            {"account": "caldav@example.com", "at": "2026-12-15T18:30:00Z", "events": 1, "message": "sign-in is needed again: token expired", "ok": false},
+            {"account": "me@example.com", "at": "2026-12-15T19:00:00Z", "events": 10, "message": "ok", "ok": true},
+        ])
+    );
+    assert_eq!(document["now"], "2026-12-15T20:00:00Z");
+    let feed = document["feed"].as_str().unwrap();
+    assert_eq!(feed.len(), 16, "{feed:?}");
+    assert!(
+        feed.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "{feed:?}"
     );
 }
 
@@ -272,12 +253,14 @@ fn status_of_an_account_never_synced() {
         "",
         0,
     );
-    expect(
-        &temp,
-        &["status", "--json"],
-        "{\"accounts\":[{\"account\":\"never@example.com\",\"at\":null,\"events\":0,\"message\":\"\",\"ok\":null}],\"now\":\"2026-12-15T20:00:00Z\"}\n",
-        "",
-        0,
+    let result = query(&temp, &["status", "--json"]);
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    let document: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        document["accounts"],
+        serde_json::json!([
+            {"account": "never@example.com", "at": null, "events": 0, "message": "", "ok": null},
+        ])
     );
 }
 
@@ -292,6 +275,7 @@ fn help_version_and_usage_errors() {
         help.stdout
     );
     assert!(help.stdout.contains("  accounts\n"));
+    assert!(help.stdout.contains("  changes [--after CURSOR]"));
     assert_eq!(run(&["--help"]).stdout, help.stdout);
 
     let version = run(&["--version"]);
@@ -332,6 +316,14 @@ fn help_version_and_usage_errors() {
             help.stdout
         )
     );
+
+    let bad_type = run(&["changes", "--type", "event.moved"]);
+    assert_eq!(bad_type.status, 1);
+    assert!(bad_type.stderr.starts_with(
+        "whatsupctl: --type must name one of event.added, event.changed, event.removed, \
+         account.trouble, account.recovered, account.removed, not \"event.moved\"\n"
+    ));
+    assert!(bad_type.stderr.contains("usage: whatsupctl "));
 }
 
 #[test]
@@ -354,8 +346,8 @@ fn malformed_instants_exit_one_without_usage() {
 #[test]
 fn every_query_uses_the_supplied_now() {
     let temp = seeded("now");
-    // At 05:00 UTC the next day, only the all-day Offsite (17th) overlaps a 24 hour
-    // window: the timed events of the fixture are all in the past by then.
+    // At 05:00 UTC the next day, only the all-day Offsite (17th) starts inside a 24
+    // hour window: the timed events of the fixture are all in the past by then.
     let profile = temp.profile_arg();
     let result = run(&[
         "--profile",
@@ -367,7 +359,59 @@ fn every_query_uses_the_supplied_now() {
     assert_eq!(result.status, 0, "{}", result.stderr);
     assert_eq!(
         result.stdout,
-        "2026-12-17	2026-12-18	Offsite	HQ	me@example.com	primary	e2
-"
+        "2026-12-17\t2026-12-18\tOffsite\tHQ\tme@example.com\tprimary\te2\n"
+    );
+}
+
+#[test]
+fn list_narrows_by_account_and_calendar() {
+    let temp = seeded("list-filters");
+    expect(
+        &temp,
+        &["list", "--account", CALDAV],
+        "2026-12-15 20:30\t2026-12-15 21:30\tTeam lunch\tCafé\tcaldav@example.com\tpersonal\tf1\n",
+        "",
+        0,
+    );
+    expect(
+        &temp,
+        &["list", "--calendar", "primary"],
+        "\
+2026-12-15 19:00\t2026-12-15 21:00\tStandup\tRoom 1\tme@example.com\tprimary\te1
+2026-12-17\t2026-12-18\tOffsite\tHQ\tme@example.com\tprimary\te2
+",
+        "",
+        0,
+    );
+    // A calendar outside the window still holds nothing.
+    expect(
+        &temp,
+        &["list", "--account", ME, "--calendar", "personal"],
+        "",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn calendars_text_and_json() {
+    let temp = seeded("calendars");
+    expect(
+        &temp,
+        &["calendars"],
+        "\
+caldav@example.com\tpersonal\tPersonal
+me@example.com\tprimary\tPrimary
+me@example.com\twork\tWork
+",
+        "",
+        0,
+    );
+    expect(
+        &temp,
+        &["calendars", "--json"],
+        "{\"calendars\":[{\"account\":\"caldav@example.com\",\"id\":\"personal\",\"name\":\"Personal\"},{\"account\":\"me@example.com\",\"id\":\"primary\",\"name\":\"Primary\"},{\"account\":\"me@example.com\",\"id\":\"work\",\"name\":\"Work\"}]}\n",
+        "",
+        0,
     );
 }
