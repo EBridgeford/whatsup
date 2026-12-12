@@ -324,7 +324,7 @@ fn call(params: &Value, backend: &mut dyn Backend) -> Reply {
     };
     let empty = Map::new();
     let arguments = match params.get("arguments") {
-        None | Some(Value::Null) => &empty,
+        None => &empty,
         Some(Value::Object(object)) => object,
         Some(_) => return Reply::Error(-32602, "arguments must be an object".to_owned()),
     };

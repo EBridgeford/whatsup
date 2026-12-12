@@ -832,13 +832,15 @@ fn tools_call_validates_its_envelope() {
     assert_eq!(code, -32602);
     assert!(message.contains("name"), "{message}");
     // Arguments that are not an object.
-    let (code, message) = error(
-        &mut backend,
-        "tools/call",
-        json!({"name": "status", "arguments": []}),
-    );
-    assert_eq!(code, -32602);
-    assert!(message.contains("arguments"), "{message}");
+    for arguments in [json!([]), json!(null), json!("none"), json!(3)] {
+        let (code, message) = error(
+            &mut backend,
+            "tools/call",
+            json!({"name": "status", "arguments": arguments}),
+        );
+        assert_eq!(code, -32602, "{arguments}");
+        assert!(message.contains("arguments"), "{arguments}: {message}");
+    }
     // Unknown tool.
     let (code, message) = error(
         &mut backend,
