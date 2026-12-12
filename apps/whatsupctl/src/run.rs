@@ -14,7 +14,7 @@ use whatsup_core::feed::FeedRow;
 use whatsup_core::render;
 use whatsup_core::time::{self, Offsets};
 use whatsup_core::upcoming;
-use whatsup_store::{Reader, SyncState};
+use whatsup_store::{Access, Account, Reader, SyncState, load_accounts};
 
 use crate::args::{Command, Globals, NAME, USAGE};
 use crate::clock::LocalTime;
@@ -60,7 +60,12 @@ pub fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Version => {
-            println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "{NAME} {} rev={} schema={}",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("WHATSUP_REV").unwrap_or("unknown"),
+                whatsup_store::SCHEMA,
+            );
             Ok(())
         }
         Command::Upcoming {
@@ -253,26 +258,11 @@ pub fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Accounts { globals, json } => {
-            let shell = Shell::open(&globals)?;
-            let accounts = shell.reader.accounts()?;
-            if json {
-                let documents: Vec<Value> = accounts
-                    .iter()
-                    .map(|account| {
-                        json!({
-                            "name": account.name,
-                            "kind": account.kind.as_str(),
-                            "url": account.url,
-                            "username": account.username,
-                        })
-                    })
-                    .collect();
-                println!("{}", json!({ "accounts": documents }));
-            } else {
-                for account in &accounts {
-                    println!("{}\t{}", plain(&account.name), account.kind.as_str());
-                }
-            }
+            // The accounts file stands alone: no database, and therefore no sync, is
+            // needed to list who the profile holds.
+            let profile = profile_path(globals.profile.as_deref())?;
+            let accounts = load_accounts(&profile)?;
+            print_accounts(&accounts, json);
             Ok(())
         }
         Command::Status { globals, json } => {
@@ -284,6 +274,7 @@ pub fn run(command: Command) -> Result<()> {
 
 /// One open profile and the clock the command should use.
 struct Shell {
+    profile: PathBuf,
     reader: Reader,
     clock: LocalTime,
     now: i64,
@@ -296,7 +287,12 @@ impl Shell {
         let reader = Reader::open(&profile)?;
         let clock = LocalTime::system();
         let now = globals.now.unwrap_or_else(|| clock.now());
-        Ok(Self { reader, clock, now })
+        Ok(Self {
+            profile,
+            reader,
+            clock,
+            now,
+        })
     }
 
     /// Events as tab-separated lines or one `{"events": [...]}` document.
@@ -387,10 +383,50 @@ fn title_text(event: &Event) -> String {
     }
 }
 
+/// Every account as tab-separated lines or one `{"accounts": [...]}` document.
+///
+/// The accounts come from the profile's accounts file, never from the database, and the
+/// secret reference is not printed in either form.
+fn print_accounts(accounts: &[Account], json: bool) {
+    if json {
+        let documents: Vec<Value> = accounts
+            .iter()
+            .map(|account| {
+                json!({
+                    "name": account.name,
+                    "kind": account.kind.as_str(),
+                    "url": account.url,
+                    "username": account.username,
+                    "rights": rights(account),
+                })
+            })
+            .collect();
+        println!("{}", json!({ "accounts": documents }));
+    } else {
+        for account in accounts {
+            println!(
+                "{}\t{}\taccess={}",
+                plain(&account.name),
+                account.kind.as_str(),
+                account.access.as_str()
+            );
+        }
+    }
+}
+
+/// What the account's access lets this build do upstream.
+fn rights(account: &Account) -> Value {
+    json!({ "remote_writes": account.access == Access::Modify })
+}
+
 /// `status`: last sync, outcome, message and recorded event count per account, plus
 /// the database's feed id in the JSON form.
+///
+/// It reads the accounts file like every other command but still needs a database: a
+/// profile that was never synced has no sync state to report, so it is the store's
+/// `Missing` sentence rather than an invented empty answer.
 fn status(shell: &Shell, json: bool) -> Result<()> {
-    let accounts = shell.reader.accounts()?;
+    let accounts = load_accounts(&shell.profile)?;
     let states = shell.reader.sync_states()?;
     let by_account: BTreeMap<&str, &SyncState> = states
         .iter()
@@ -406,6 +442,7 @@ fn status(shell: &Shell, json: bool) -> Result<()> {
                     "ok": state.ok,
                     "message": state.message,
                     "events": state.events,
+                    "rights": rights(account),
                 }),
                 None => json!({
                     "account": account.name,
@@ -413,6 +450,7 @@ fn status(shell: &Shell, json: bool) -> Result<()> {
                     "ok": Value::Null,
                     "message": "",
                     "events": 0,
+                    "rights": rights(account),
                 }),
             })
             .collect();
@@ -435,15 +473,20 @@ fn status(shell: &Shell, json: bool) -> Result<()> {
                     state.message.as_str()
                 };
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\taccess={}",
                     plain(&account.name),
                     time::format_local(state.at, &shell.clock),
                     if state.ok { "ok" } else { "failed" },
                     plain(message),
                     state.events,
+                    account.access.as_str(),
                 );
             }
-            None => println!("{}\t-\tnever\t-\t0", plain(&account.name)),
+            None => println!(
+                "{}\t-\tnever\t-\t0\taccess={}",
+                plain(&account.name),
+                account.access.as_str()
+            ),
         }
     }
     Ok(())

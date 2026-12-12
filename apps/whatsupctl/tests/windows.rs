@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    ME, Temp, account, at, calendar, edge_profile, midnight_profile, query, run_with, seeded,
-    state, sync, titled,
+    ME, Temp, account, add_account, at, calendar, edge_profile, midnight_profile, query, run_with,
+    seeded, state, sync, titled,
 };
 use whatsup_store::Store;
 
@@ -107,8 +107,8 @@ fn upcoming_limit_truncates_and_reports_next_after_on_stderr() {
 /// before the range and one after it.
 fn paging_profile(name: &str) -> Temp {
     let temp = Temp::new(name);
+    add_account(&temp.profile(), &account(ME));
     let mut store = Store::open(&temp.profile()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     let events = vec![
         titled(
             ME,

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::SystemTime;
 
-use common::{Temp, query, run, run_with, seeded, snapshot};
+use common::{Temp, accounts_only, query, run, run_with, seeded, snapshot};
 
 /// Every command, in both output forms.
 const COMMANDS: &[&[&str]] = &[
@@ -102,6 +102,21 @@ fn execute_all(temp: &Temp) {
     assert_eq!(run(&["--version"]).status, 0);
 }
 
+/// The accounts file, byte for byte and mtime included: whatsupctl never writes it.
+fn assert_accounts_untouched(
+    before: &BTreeMap<String, (u64, u64, SystemTime)>,
+    after: &BTreeMap<String, (u64, u64, SystemTime)>,
+) {
+    let name = whatsup_store::ACCOUNTS_FILE;
+    let before_entry = before
+        .get(name)
+        .unwrap_or_else(|| panic!("the fixture has no {name}"));
+    let after_entry = after
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} disappeared"));
+    assert_eq!(before_entry, after_entry, "the accounts file moved");
+}
+
 /// The whole profile, file by file. SQLite's -shm WAL index is shared memory, not
 /// database content: every connection that attaches to a WAL database rewrites its
 /// read-mark slots (the read-only binary included), so its bytes cannot take part in a
@@ -138,11 +153,14 @@ fn every_command_leaves_a_quiescent_profile_untouched() {
     let temp = seeded("read-only-quiescent");
     let before = snapshot(&temp.profile());
     assert!(before.contains_key(whatsup_store::DB_FILE));
+    assert!(before.contains_key(whatsup_store::ACCOUNTS_FILE));
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
+    assert_accounts_untouched(&before, &snapshot(&temp.profile()));
     // A second pass proves the outcome is stable, not a one-off warm-up.
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
+    assert_accounts_untouched(&before, &snapshot(&temp.profile()));
 }
 
 #[test]
@@ -150,11 +168,38 @@ fn every_command_leaves_an_open_profile_untouched() {
     let temp = seeded("read-only-open");
     // A live writer handle: WAL mode, the WAL-index in place. Reads must still leave
     // every database byte alone.
-    let store = whatsup_store::Store::open(&temp.profile()).unwrap();
-    assert_eq!(store.accounts().unwrap().len(), 2, "the handle is live");
+    let _store = whatsup_store::Store::open(&temp.profile()).unwrap();
+    assert_eq!(
+        whatsup_store::load_accounts(&temp.profile()).unwrap().len(),
+        2,
+        "the handle is live"
+    );
     let before = snapshot(&temp.profile());
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
+    assert_accounts_untouched(&before, &snapshot(&temp.profile()));
+}
+
+#[test]
+fn accounts_reads_the_accounts_file_without_a_database() {
+    let temp = accounts_only("read-only-accounts-only");
+    let before = snapshot(&temp.profile());
+    assert!(before.contains_key(whatsup_store::ACCOUNTS_FILE));
+    assert!(!before.contains_key(whatsup_store::DB_FILE));
+
+    let result = query(&temp, &["accounts"]);
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    assert_eq!(result.stdout, "new@example.com\tgoogle\taccess=modify\n");
+    let document = query(&temp, &["accounts", "--json"]);
+    assert_eq!(document.status, 0, "{}", document.stderr);
+
+    let after = snapshot(&temp.profile());
+    assert_unchanged(&before, &after);
+    assert_accounts_untouched(&before, &after);
+    assert!(
+        !temp.profile().join(whatsup_store::DB_FILE).exists(),
+        "listing accounts created a database"
+    );
 }
 
 #[test]

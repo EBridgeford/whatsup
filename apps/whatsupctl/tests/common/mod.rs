@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use whatsup_core::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
 use whatsup_core::sync::reconcile;
-use whatsup_store::{Account, AccountKind, Store, SyncState};
+use whatsup_store::{Access, Account, AccountKind, Store, SyncState, put_account};
 
 /// The binary under test.
 pub const BIN: &str = env!("CARGO_BIN_EXE_whatsupctl");
@@ -106,24 +106,48 @@ fn finish(output: Output) -> Run {
     }
 }
 
-/// A Google account.
+/// The secret reference an account named `name` would carry.
+///
+/// Fixtures never need a real secret: the read-only binary neither opens nor prints it.
+pub fn secret(name: &str) -> String {
+    format!("file:{name}.json")
+}
+
+/// A read-only Google account.
 pub fn account(name: &str) -> Account {
     Account {
         name: name.to_owned(),
         kind: AccountKind::Google,
         url: String::new(),
         username: name.to_owned(),
+        access: Access::ReadOnly,
+        secret: secret(name),
     }
 }
 
-/// A CalDAV account.
+/// A read-only CalDAV account.
 pub fn caldav(name: &str, url: &str) -> Account {
     Account {
         name: name.to_owned(),
         kind: AccountKind::Caldav,
         url: url.to_owned(),
         username: name.to_owned(),
+        access: Access::ReadOnly,
+        secret: secret(name),
     }
+}
+
+/// A Google account with upstream write access.
+pub fn writable(name: &str) -> Account {
+    Account {
+        access: Access::Modify,
+        ..account(name)
+    }
+}
+
+/// Seed one account into the profile's accounts file.
+pub fn add_account(profile: &Path, account: &Account) {
+    put_account(profile, account).unwrap();
 }
 
 /// A calendar.
@@ -218,9 +242,9 @@ pub fn sync(
 /// Returns the temp directory holding the seeded profile.
 pub fn seeded(name: &str) -> Temp {
     let temp = Temp::new(name);
+    add_account(&temp.profile(), &account(ME));
+    add_account(&temp.profile(), &caldav(CALDAV, CALDAV_URL));
     let mut store = Store::open(&temp.profile()).unwrap();
-    store.put_account(&account(ME)).unwrap();
-    store.put_account(&caldav(CALDAV, CALDAV_URL)).unwrap();
 
     let mut standup = titled(
         ME,
@@ -395,8 +419,8 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64, SystemTime)> {
 
 /// A one-calendar Google account for the small window-edge fixtures.
 fn simple_store(temp: &Temp, events: Vec<Event>) {
+    add_account(&temp.profile(), &account(ME));
     let mut store = Store::open(&temp.profile()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     let count = events.len() as i64;
     sync(
         &mut store,
@@ -475,7 +499,14 @@ pub fn midnight_profile(name: &str) -> Temp {
 /// A profile with one account and no sync yet: nothing but the account row.
 pub fn account_only(name: &str) -> Temp {
     let temp = Temp::new(name);
-    let mut store = Store::open(&temp.profile()).unwrap();
-    store.put_account(&account("never@example.com")).unwrap();
+    add_account(&temp.profile(), &account("never@example.com"));
+    Store::open(&temp.profile()).unwrap();
+    temp
+}
+
+/// A profile with a synced-looking account file but no database at all.
+pub fn accounts_only(name: &str) -> Temp {
+    let temp = Temp::new(name);
+    add_account(&temp.profile(), &writable("new@example.com"));
     temp
 }

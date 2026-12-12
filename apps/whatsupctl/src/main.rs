@@ -1,8 +1,9 @@
-//! `whatsupctl`: read the local whatsup calendar cache.
+//! `whatsupctl`: read the local whatsup calendar cache and account list.
 //!
-//! Read-only by construction: the profile is opened through
-//! [`whatsup_store::Reader`] (a read-only SQLite connection) and this binary makes
-//! no network requests and writes no files.
+//! Read-only by construction: the cache is opened through
+//! [`whatsup_store::Reader`] (a read-only SQLite connection), the accounts come from
+//! the profile's accounts file through [`whatsup_store::load_accounts`], and this
+//! binary makes no network requests and writes no files.
 
 mod args;
 mod clock;

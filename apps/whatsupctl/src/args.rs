@@ -17,8 +17,8 @@ pub const NAME: &str = "whatsupctl";
 pub const USAGE: &str = "\
 usage: whatsupctl [--profile PATH] [--now RFC3339] COMMAND [OPTIONS]
 
-Read the local whatsup calendar cache. This program never writes and never uses
-the network.
+Read the local whatsup calendar cache and the profile's accounts file. This
+program never writes and never uses the network.
 
 Commands (each accepts --json for one JSON document on stdout):
   upcoming [--after T] [--hours N] [--limit N]
@@ -44,9 +44,11 @@ Commands (each accepts --json for one JSON document on stdout):
   calendars
       one \"account<TAB>id<TAB>name\" line per calendar
   accounts
-      one \"name<TAB>kind\" line per account
+      one \"name<TAB>kind<TAB>access=read-only|modify\" line per account, from the
+      profile's accounts file; no database is needed
   status
-      account<TAB>last sync<TAB>ok<TAB>message<TAB>event count, per account
+      account<TAB>last sync<TAB>ok<TAB>message<TAB>event count<TAB>access=..., per
+      account, from the accounts file and the cache; needs a synced profile
   help | --help
       this text
   --version

@@ -6,7 +6,7 @@ mod common;
 
 use std::fs;
 
-use common::{ME, Temp, account, at, calendar, query, seeded, state, sync, titled};
+use common::{ME, Temp, account, add_account, at, calendar, query, seeded, state, sync, titled};
 use whatsup_store::Store;
 
 /// Build a profile with one deterministic history: two events first seen, then one
@@ -14,8 +14,8 @@ use whatsup_store::Store;
 /// and finally the account's removal. Sequence numbers 1 to 8.
 fn history(name: &str) -> Temp {
     let temp = Temp::new(name);
+    add_account(&temp.profile(), &account(ME));
     let mut store = Store::open(&temp.profile()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     let calendars = [calendar("primary", "Primary")];
     let standup = titled(
         ME,
@@ -245,8 +245,12 @@ fn changes_refuses_a_cursor_from_another_feed() {
 
     // Recreating the profile gives the database a new feed id.
     fs::remove_dir_all(temp.profile()).unwrap();
-    let store = Store::open(&temp.profile()).unwrap();
-    assert_eq!(store.accounts().unwrap().len(), 0, "the profile is fresh");
+    Store::open(&temp.profile()).unwrap();
+    assert_eq!(
+        whatsup_store::load_accounts(&temp.profile()).unwrap().len(),
+        0,
+        "the profile is fresh"
+    );
 
     let result = query(&temp, &["changes", "--after", &cursor]);
     assert_eq!(result.status, 1);

@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{CALDAV, ME, account_only, query, run, seeded};
+use std::fs;
+
+use common::{CALDAV, ME, Temp, account_only, accounts_only, query, run, seeded};
 
 /// Run args with the fixture profile and assert the exact outcome.
 fn expect(temp: &common::Temp, args: &[&str], stdout: &str, stderr: &str, status: i32) {
@@ -196,14 +198,17 @@ fn accounts_text_and_json() {
     expect(
         &temp,
         &["accounts"],
-        "caldav@example.com\tcaldav\nme@example.com\tgoogle\n",
+        "\
+caldav@example.com\tcaldav\taccess=read-only
+me@example.com\tgoogle\taccess=read-only
+",
         "",
         0,
     );
     expect(
         &temp,
         &["accounts", "--json"],
-        "{\"accounts\":[{\"kind\":\"caldav\",\"name\":\"caldav@example.com\",\"url\":\"https://caldav.example.com\",\"username\":\"caldav@example.com\"},{\"kind\":\"google\",\"name\":\"me@example.com\",\"url\":\"\",\"username\":\"me@example.com\"}]}\n",
+        "{\"accounts\":[{\"kind\":\"caldav\",\"name\":\"caldav@example.com\",\"rights\":{\"remote_writes\":false},\"url\":\"https://caldav.example.com\",\"username\":\"caldav@example.com\"},{\"kind\":\"google\",\"name\":\"me@example.com\",\"rights\":{\"remote_writes\":false},\"url\":\"\",\"username\":\"me@example.com\"}]}\n",
         "",
         0,
     );
@@ -216,8 +221,8 @@ fn status_text_and_json_with_the_feed_id() {
         &temp,
         &["status"],
         "\
-caldav@example.com\t2026-12-15 18:30\tfailed\tsign-in is needed again: token expired\t1
-me@example.com\t2026-12-15 19:00\tok\tok\t10
+caldav@example.com\t2026-12-15 18:30\tfailed\tsign-in is needed again: token expired\t1\taccess=read-only
+me@example.com\t2026-12-15 19:00\tok\tok\t10\taccess=read-only
 ",
         "",
         0,
@@ -229,8 +234,8 @@ me@example.com\t2026-12-15 19:00\tok\tok\t10
     assert_eq!(
         document["accounts"],
         serde_json::json!([
-            {"account": "caldav@example.com", "at": "2026-12-15T18:30:00Z", "events": 1, "message": "sign-in is needed again: token expired", "ok": false},
-            {"account": "me@example.com", "at": "2026-12-15T19:00:00Z", "events": 10, "message": "ok", "ok": true},
+            {"account": "caldav@example.com", "at": "2026-12-15T18:30:00Z", "events": 1, "message": "sign-in is needed again: token expired", "ok": false, "rights": {"remote_writes": false}},
+            {"account": "me@example.com", "at": "2026-12-15T19:00:00Z", "events": 10, "message": "ok", "ok": true, "rights": {"remote_writes": false}},
         ])
     );
     assert_eq!(document["now"], "2026-12-15T20:00:00Z");
@@ -249,7 +254,7 @@ fn status_of_an_account_never_synced() {
     expect(
         &temp,
         &["status"],
-        "never@example.com\t-\tnever\t-\t0\n",
+        "never@example.com\t-\tnever\t-\t0\taccess=read-only\n",
         "",
         0,
     );
@@ -259,8 +264,106 @@ fn status_of_an_account_never_synced() {
     assert_eq!(
         document["accounts"],
         serde_json::json!([
-            {"account": "never@example.com", "at": null, "events": 0, "message": "", "ok": null},
+            {"account": "never@example.com", "at": null, "events": 0, "message": "", "ok": null, "rights": {"remote_writes": false}},
         ])
+    );
+}
+
+#[test]
+fn accounts_work_without_a_database_and_status_needs_one() {
+    let temp = accounts_only("accounts-no-database");
+    expect(
+        &temp,
+        &["accounts"],
+        "new@example.com\tgoogle\taccess=modify\n",
+        "",
+        0,
+    );
+    expect(
+        &temp,
+        &["accounts", "--json"],
+        "{\"accounts\":[{\"kind\":\"google\",\"name\":\"new@example.com\",\"rights\":{\"remote_writes\":true},\"url\":\"\",\"username\":\"new@example.com\"}]}\n",
+        "",
+        0,
+    );
+    // status reports last sync: a profile with no cache has nothing to report.
+    let profile = temp.profile_arg();
+    let status = query(&temp, &["status"]);
+    assert_eq!(status.status, 1);
+    assert!(status.stdout.is_empty());
+    assert_eq!(
+        status.stderr,
+        format!("whatsupctl: no whatsup profile at {profile}; run `whatsup sync` first\n")
+    );
+}
+
+#[test]
+fn a_database_from_another_build_is_reported_verbatim() {
+    let temp = seeded("schema-mismatch");
+    // seeded() dropped its writer; drop the write-ahead companions too so the main
+    // file alone is read. Stamping an older schema version on it is all an older
+    // build would have left behind.
+    let db = temp.profile().join(whatsup_store::DB_FILE);
+    for suffix in ["-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        match fs::remove_file(std::path::PathBuf::from(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("could not remove {suffix}: {error}"),
+        }
+    }
+    let mut header = fs::read(&db).unwrap();
+    assert_eq!(&header[..16], b"SQLite format 3\0");
+    header[60..64].copy_from_slice(&2i32.to_be_bytes());
+    fs::write(&db, &header).unwrap();
+
+    let profile = temp.profile_arg();
+    let status = query(&temp, &["status"]);
+    assert_eq!(status.status, 1);
+    assert!(status.stdout.is_empty());
+    assert_eq!(
+        status.stderr,
+        format!(
+            "whatsupctl: the database at {profile} was written by a different whatsup \
+             build; the next `whatsup sync` replaces it and fetches everything again \
+             (accounts are kept; change-feed cursors start over)\n"
+        )
+    );
+    // Accounts live in their own file, so the cache's version does not hide them.
+    expect(
+        &temp,
+        &["accounts"],
+        "\
+caldav@example.com\tcaldav\taccess=read-only
+me@example.com\tgoogle\taccess=read-only
+",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn a_malformed_accounts_file_is_one_sentence_naming_it() {
+    let temp = Temp::new("accounts-malformed");
+    let profile = temp.profile();
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join(whatsup_store::ACCOUNTS_FILE),
+        "{\"accounts\":[{\"name\":\"a\",\"kind\":\"google\",\"url\":\"\",\
+         \"username\":\"a\",\"access\":\"read-only\"}]}",
+    )
+    .unwrap();
+
+    let result = query(&temp, &["accounts"]);
+    assert_eq!(result.status, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        result.stderr,
+        format!(
+            "whatsupctl: {}/accounts.json: the accounts file's entry 1 has no \"secret\"\n",
+            profile.display()
+        )
     );
 }
 
@@ -280,7 +383,15 @@ fn help_version_and_usage_errors() {
 
     let version = run(&["--version"]);
     assert_eq!(version.status, 0);
-    assert_eq!(version.stdout, "whatsupctl 0.1.0\n");
+    assert_eq!(
+        version.stdout,
+        format!(
+            "whatsupctl {} rev={} schema={}\n",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("WHATSUP_REV").unwrap_or("unknown"),
+            whatsup_store::SCHEMA,
+        )
+    );
     assert!(version.stderr.is_empty());
 
     // An unknown command and an unknown flag print one sentence and then the usage.
