@@ -1,5 +1,7 @@
 # whatsup
 
+There's like 40 of these but I thought it'd be fun to create another. Modeled on https://github.com/anomalyco/crypt/ conceptually.
+
 A narrowly focused MCP server for calendar events.
 
 It takes events in from upstream calendars, stores them durably in a local SQLite
