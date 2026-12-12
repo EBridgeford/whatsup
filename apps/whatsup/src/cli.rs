@@ -61,7 +61,7 @@ COMMANDS:
   agents list
         Print one line per client in the grants file: client=NAME write=true|false.
   agents allow CLIENT
-        Let this client create events. Only a person at a terminal can do this: it asks on
+        Let this client create events. It refuses without a terminal: it asks on
         stderr for the client's name and grants it only when the name is typed exactly.
   agents revoke CLIENT
         Take the grant back. No terminal is needed.

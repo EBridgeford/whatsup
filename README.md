@@ -67,6 +67,12 @@ seven days and `whatsup sync` will say to sign in again. Publishing the consent 
     printf '%s\n' "$PASSWORD" | whatsup account add caldav NAME --url URL --user USER [--access read-only|modify]
 
 `--url` is the server's CalDAV root and is required. The password is read from stdin.
+The URL must be `https`; plain `http` is accepted only for this machine (`localhost`,
+`127.0.0.0/8`, `[::1]`). A URL that carries a user name or password is refused: the user
+goes in `--user` and the password on stdin, so neither ends up in the accounts file. The
+same rule holds for every request whatsup sends, and the account's sign-in is only ever
+sent to the scheme, host and port of `--url`: if the server answers with an address on
+another server, the sync or the create fails and says so.
 For example, Fastmail's CalDAV root is `https://caldav.fastmail.com/`, the user is the
 full email address, and the password must be an app password created in Fastmail's
 settings.
@@ -154,6 +160,13 @@ Two things must both hold, and both are decided by a person:
 
   Grants are in `<profile>/agent-clients.json` and are read on every call, so they take
   effect without a restart. A server started without `--client` can never create events.
+
+  What this does and does not protect: no MCP tool can change a grant, an account's
+  access or the accounts file, so an agent that only has the tools cannot give itself the
+  write tier. It is not a barrier against a program running as you with a shell: such a
+  program can attach a pseudo-terminal, edit `agent-clients.json`, start
+  `whatsup mcp --client NAME` itself, or read `<profile>/secrets/` directly. File modes
+  (0700/0600) keep other users out, not your own processes.
 
 What happens on a call, in order: the tier is checked, then the arguments, then that the
 account exists and is writable, then that the calendar is one the cache knows for that

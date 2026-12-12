@@ -41,7 +41,7 @@ different numbers do not (see "Updating").
 
 The repository has a flake (`flake.nix`) whose default package holds both binaries:
 
-    orch-build nix build /home/eric/projects/whatsup#default --no-link --print-out-paths
+    nix build .#default --no-link --print-out-paths
 
 To install it and register the MCP server, the configuration repository (`~/eric-nixos`)
 carries one module for it, `modules/whatsup.nix`, plus the flake input in `flake.nix`
