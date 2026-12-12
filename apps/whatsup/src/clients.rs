@@ -183,6 +183,9 @@ fn set_grant(profile: &Path, client: &str, write: bool) -> Result<(), String> {
 
 /// Writes the grants file atomically, mode 0600, creating or tightening the profile directory
 /// to 0700.
+///
+/// A staging path that exists is removed first, never opened: `remove_file` does not follow a
+/// symlink left there, so the write can never land in the file such a link points at.
 fn write_file(profile: &Path, text: &str) -> Result<(), String> {
     let path: PathBuf = profile.join(CLIENTS_FILE);
     whatsup_store::secure_profile_dir(profile)
@@ -191,10 +194,14 @@ fn write_file(profile: &Path, text: &str) -> Result<(), String> {
     temporary.push(".new");
     let temporary = PathBuf::from(temporary);
     let outcome = (|| -> std::io::Result<()> {
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(FILE_MODE)
             .open(&temporary)?;
         file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
@@ -312,6 +319,43 @@ mod tests {
         let error = load(&profile).unwrap_err();
         assert!(error.contains(CLIENTS_FILE), "{error}");
         assert!(permit(&profile, Some("opencode")).is_err());
+    }
+
+    /// A staging path left as a symlink is removed, not opened: the write never lands in the
+    /// file the link points at, and the link is not renamed into place as the grants file.
+    #[test]
+    fn a_write_does_not_follow_a_leftover_staging_symlink() {
+        let temp = Temp::new("staging-symlink");
+        let profile = temp.base.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let victim = profile.join("victim.json");
+        let known = "{\"clients\": {}}\n";
+        fs::write(&victim, known).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        let staging = profile.join("agent-clients.json.new");
+        std::os::unix::fs::symlink(&victim, &staging).unwrap();
+
+        set_grant(&profile, "opencode", true).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            known,
+            "the grants were written through the staging symlink"
+        );
+        let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(victim_mode, 0o644, "the victim's mode is {victim_mode:o}");
+        let file = fs::symlink_metadata(profile.join(CLIENTS_FILE)).unwrap();
+        assert!(
+            file.file_type().is_file(),
+            "the grants file is not a regular file"
+        );
+        let mode = file.permissions().mode() & 0o777;
+        assert_eq!(mode, FILE_MODE, "grants file mode is {mode:o}");
+        assert!(
+            fs::symlink_metadata(&staging).is_err(),
+            "the staging path was left behind"
+        );
+        assert!(permit(&profile, Some("opencode")).is_ok());
     }
 
     #[test]

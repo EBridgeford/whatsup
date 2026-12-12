@@ -289,6 +289,9 @@ fn write_accounts(profile: &Path, accounts: &[Account]) -> Result<(), Error> {
 }
 
 /// Write `text` to `path` through a synced 0600 sibling, then rename it into place.
+///
+/// A staging path that exists is removed first, never opened: `remove_file` does not follow a
+/// symlink left there, so the write can never land in the file such a link points at.
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -297,10 +300,14 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     temp_name.push(".new");
     let temp = PathBuf::from(temp_name);
     let outcome = (|| -> std::io::Result<()> {
+        match std::fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(FILE_MODE)
             .open(&temp)?;
         file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;

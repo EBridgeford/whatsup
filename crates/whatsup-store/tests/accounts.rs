@@ -116,6 +116,42 @@ fn put_account_creates_a_private_file_and_leaves_no_temporary_behind() {
     );
 }
 
+/// A staging path left as a symlink is removed, not opened: the write never lands in the file
+/// the link points at, and the link is not renamed into place as the accounts file.
+#[test]
+fn put_account_does_not_write_through_a_leftover_staging_symlink() {
+    let tmp = TempProfile::new("accounts-staging-symlink");
+    fs::create_dir_all(tmp.path()).unwrap();
+    let victim = tmp.path().join("victim.json");
+    let known = "someone else's file\n";
+    fs::write(&victim, known).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+    let staging = tmp.path().join("accounts.json.new");
+    std::os::unix::fs::symlink(&victim, &staging).unwrap();
+
+    put_account(tmp.path(), &account(ME)).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        known,
+        "the accounts were written through the staging symlink"
+    );
+    let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+    assert_eq!(victim_mode, 0o644, "the victim's mode is {victim_mode:o}");
+    let file = fs::symlink_metadata(tmp.accounts()).unwrap();
+    assert!(
+        file.file_type().is_file(),
+        "the accounts file is not a regular file"
+    );
+    let mode = file.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "accounts file mode is {mode:o}");
+    assert!(
+        fs::symlink_metadata(&staging).is_err(),
+        "the staging path was left behind"
+    );
+    assert_eq!(load_accounts(tmp.path()).unwrap(), vec![account(ME)]);
+}
+
 #[test]
 fn put_account_replaces_by_name_and_sorts_the_rest() {
     let tmp = TempProfile::new("accounts-replace");
