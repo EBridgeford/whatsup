@@ -1,4 +1,4 @@
-//! The read-write whatsup shell: accounts, sign-in, sync, reminders and the MCP server.
+//! The read-write whatsup shell: accounts, sign-in, sync and the MCP server.
 //!
 //! Every decision belongs to whatsup-core; this binary does I/O and wiring only.
 
@@ -7,8 +7,6 @@ mod cli;
 mod clock;
 mod mcp;
 mod net;
-mod notify;
-mod remind;
 mod secrets;
 mod sync;
 
@@ -19,7 +17,6 @@ use whatsup_store::Store;
 
 use crate::cli::Command;
 use crate::clock::{Clock, LocalZone};
-use crate::notify::Notifier;
 use crate::secrets::Secrets;
 
 /// The one sentence per failure this binary prints.
@@ -58,9 +55,9 @@ fn run() -> Result<u8> {
             account::add_google(&profile, &name, Path::new(&client_file), api_base)?;
             Ok(0)
         }
-        Command::AccountAddFastmail { name, user, url } => {
+        Command::AccountAddCaldav { name, user, url } => {
             let profile = profile_dir(invocation.profile)?;
-            account::add_fastmail(&profile, &name, &user, &url)?;
+            account::add_caldav(&profile, &name, &user, &url)?;
             Ok(0)
         }
         Command::AccountList => {
@@ -70,57 +67,30 @@ fn run() -> Result<u8> {
         }
         Command::AccountRemove { name } => {
             let profile = profile_dir(invocation.profile)?;
-            account::remove(&profile, &name)?;
+            account::remove(&profile, &name, clock.now())?;
             Ok(0)
         }
-        Command::Sync { days } => {
+        Command::Sync { days, account } => {
             let profile = profile_dir(invocation.profile)?;
             let now = clock.now();
             let mut store = Store::open(&profile)?;
             let secrets = Secrets::new(&profile);
-            let outcomes = sync::sync_all(&mut store, &secrets, now, sync::window(now, days))?;
+            let outcomes = sync::sync_all(
+                &mut store,
+                &secrets,
+                now,
+                sync::window(now, days),
+                account.as_deref(),
+            )?;
             sync::print(&outcomes);
             Ok(u8::from(outcomes.iter().any(|outcome| !outcome.ok)))
         }
-        Command::Remind {
-            lead,
-            no_sync,
-            dry_run,
-            notifier,
-        } => {
-            let profile = profile_dir(invocation.profile)?;
-            let now = clock.now();
-            let zone = LocalZone::system()?;
-            let mut store = Store::open(&profile)?;
-            let secrets = Secrets::new(&profile);
-            if !no_sync {
-                let outcomes = sync::sync_all(
-                    &mut store,
-                    &secrets,
-                    now,
-                    sync::window(now, cli::DEFAULT_DAYS),
-                )?;
-                for outcome in &outcomes {
-                    if let Some(error) = &outcome.error {
-                        eprintln!("whatsup: {}: {error}", outcome.account);
-                    }
-                }
-            }
-            let notifier = Notifier::new(notifier.as_deref());
-            remind::run(&mut store, &notifier, now, &zone, lead, dry_run)
-        }
-        Command::Mcp { notifier } => {
+        Command::Mcp => {
             let profile = profile_dir(invocation.profile)?;
             let zone = LocalZone::system()?;
             let store = Store::open(&profile)?;
-            let shell = mcp::Shell::new(
-                store,
-                profile.clone(),
-                clock,
-                zone,
-                Notifier::new(notifier.as_deref()),
-                Secrets::new(&profile),
-            );
+            let shell =
+                mcp::Shell::new(store, profile.clone(), clock, zone, Secrets::new(&profile));
             mcp::serve(shell)
         }
     }

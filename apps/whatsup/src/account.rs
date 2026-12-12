@@ -34,13 +34,13 @@ const VERIFIER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 /// What the browser is told after a successful sign-in.
 pub const SIGNED_IN_PAGE: &str = "whatsup is signed in. You can close this tab.";
 
-/// Stores a Fastmail CalDAV account; the app password comes from stdin, one line.
-pub fn add_fastmail(profile: &Path, name: &str, user: &str, url: &str) -> Result<()> {
+/// Stores a CalDAV account; the password comes from stdin, one line.
+pub fn add_caldav(profile: &Path, name: &str, user: &str, url: &str) -> Result<()> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     let password = line.trim_end_matches(['\n', '\r']).to_owned();
     if password.is_empty() {
-        return Err("the app password on stdin is empty; nothing was stored".into());
+        return Err("the password on stdin is empty; nothing was stored".into());
     }
     Secrets::new(profile).write_password(name, &password)?;
     let mut store = Store::open(profile)?;
@@ -50,7 +50,7 @@ pub fn add_fastmail(profile: &Path, name: &str, user: &str, url: &str) -> Result
         url: url.to_owned(),
         username: user.to_owned(),
     })?;
-    println!("account={name} added kind=fastmail");
+    println!("account={name} added kind=caldav");
     Ok(())
 }
 
@@ -76,10 +76,10 @@ pub fn list(profile: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Forgets an account, its cached events and its secret.
-pub fn remove(profile: &Path, name: &str) -> Result<()> {
+/// Forgets an account, its cached events and its secret, and records the removal.
+pub fn remove(profile: &Path, name: &str, now: i64) -> Result<()> {
     let mut store = Store::open(profile)?;
-    let existed = store.remove_account(name)?;
+    let existed = store.remove_account(name, now)?;
     Secrets::new(profile).remove(name)?;
     if !existed {
         return Err(format!("there is no account named {name}").into());

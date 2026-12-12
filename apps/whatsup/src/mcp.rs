@@ -1,20 +1,19 @@
 //! The MCP server on stdin/stdout: the core speaks the protocol, this wires it to the
-//! profile, the clock and the desktop notifier.
+//! profile's cache, its change feed, the clock and the network.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use whatsup_core::event::{Event, NotifiedKey};
+use whatsup_core::event::{Calendar, Event, EventKey};
+use whatsup_core::feed::ChangeType;
 use whatsup_core::mcp as core_mcp;
-use whatsup_core::mcp::Backend;
+use whatsup_core::mcp::{Backend, ChangePage};
 use whatsup_core::time::{self, Offsets};
 use whatsup_store::Store;
 
 use crate::cli::DEFAULT_DAYS;
 use crate::clock::{Clock, LocalZone};
-use crate::notify::Notifier;
-use crate::remind;
 use crate::secrets::Secrets;
 use crate::sync;
 
@@ -24,7 +23,6 @@ pub struct Shell {
     profile: PathBuf,
     clock: Clock,
     zone: LocalZone,
-    notifier: Notifier,
     secrets: Secrets,
 }
 
@@ -34,7 +32,6 @@ impl Shell {
         profile: PathBuf,
         clock: Clock,
         zone: LocalZone,
-        notifier: Notifier,
         secrets: Secrets,
     ) -> Shell {
         Shell {
@@ -42,7 +39,6 @@ impl Shell {
             profile,
             clock,
             zone,
-            notifier,
             secrets,
         }
     }
@@ -59,20 +55,30 @@ impl Backend for Shell {
 
     fn status(&mut self) -> std::result::Result<Value, String> {
         let accounts = self.store.accounts().map_err(|error| error.to_string())?;
-        let sync = self
+        let calendars = self
             .store
-            .sync_states()
-            .map_err(|error| error.to_string())?;
+            .calendars()
+            .map_err(|error| error.to_string())?
+            .len();
         let events = self
             .store
             .all_events()
             .map_err(|error| error.to_string())?
             .len();
+        let sync = self
+            .store
+            .sync_states()
+            .map_err(|error| error.to_string())?;
+        let feed = self.store.feed().map_err(|error| error.to_string())?;
         Ok(json!({
+            "profile": self.profile.display().to_string(),
+            "feed": feed,
             "accounts": accounts
                 .iter()
                 .map(|account| json!({"name": account.name, "kind": account.kind.as_str()}))
                 .collect::<Vec<Value>>(),
+            "calendars": calendars,
+            "events": events,
             "sync": sync
                 .iter()
                 .map(|state| json!({
@@ -83,9 +89,26 @@ impl Backend for Shell {
                     "events": state.events,
                 }))
                 .collect::<Vec<Value>>(),
-            "events": events,
-            "profile": self.profile.display().to_string(),
         }))
+    }
+
+    fn accounts(&mut self) -> std::result::Result<Value, String> {
+        let accounts = self.store.accounts().map_err(|error| error.to_string())?;
+        Ok(json!({
+            "accounts": accounts
+                .iter()
+                .map(|account| json!({
+                    "name": account.name,
+                    "kind": account.kind.as_str(),
+                    "url": account.url,
+                    "username": account.username,
+                }))
+                .collect::<Vec<Value>>(),
+        }))
+    }
+
+    fn calendars(&mut self) -> std::result::Result<Vec<(String, Calendar)>, String> {
+        self.store.calendars().map_err(|error| error.to_string())
     }
 
     fn events(
@@ -99,36 +122,44 @@ impl Backend for Shell {
             .map_err(|error| error.to_string())
     }
 
-    fn pending(&mut self, lead: Option<i64>) -> std::result::Result<Vec<Event>, String> {
-        let now = self.clock.now();
-        remind::select(self.store.reader(), now, lead, &self.zone)
-            .map_err(|error| error.to_string())
+    fn event(&mut self, key: &EventKey) -> std::result::Result<Option<Event>, String> {
+        self.store.event(key).map_err(|error| error.to_string())
     }
 
-    fn sync(&mut self) -> std::result::Result<Value, String> {
+    fn changes(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+        types: &[ChangeType],
+        account: Option<&str>,
+    ) -> std::result::Result<ChangePage, String> {
+        let page = self
+            .store
+            .changes(after, limit, types, account)
+            .map_err(|error| error.to_string())?;
+        match page {
+            Ok(rows) => Ok(ChangePage {
+                feed: rows.feed,
+                rows: rows.rows,
+                cursor: rows.cursor,
+                has_more: rows.has_more,
+            }),
+            // A cursor the feed cannot read after is an answer, not a failed read.
+            Err(cursor) => Err(cursor.to_string()),
+        }
+    }
+
+    fn sync(&mut self, account: Option<&str>) -> std::result::Result<Value, String> {
         let now = self.clock.now();
         let outcomes = sync::sync_all(
             &mut self.store,
             &self.secrets,
             now,
             sync::window(now, DEFAULT_DAYS),
+            account,
         )
         .map_err(|error| error.to_string())?;
         Ok(sync::results_json(&outcomes))
-    }
-
-    fn notify(
-        &mut self,
-        title: &str,
-        body: &str,
-        keys: &[NotifiedKey],
-    ) -> std::result::Result<Value, String> {
-        self.notifier.run(title, body)?;
-        let marked = self
-            .store
-            .mark_notified(keys, self.clock.now())
-            .map_err(|error| error.to_string())?;
-        Ok(json!({"notified": marked}))
     }
 }
 

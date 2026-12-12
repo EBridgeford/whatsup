@@ -9,23 +9,17 @@ use std::os::unix::fs::PermissionsExt;
 const PASSWORD: &str = "hunter2-canary";
 
 #[test]
-fn adding_a_fastmail_account_locks_down_the_secret_and_list_never_prints_it() {
-    let temp = common::Temp::new("accounts", "fastmail");
-    let add = common::run_with_stdin(
-        &temp.profile(),
-        None,
-        &[
-            "account",
-            "add",
-            "fastmail",
-            "personal",
-            "--user",
-            "kittens@example.com",
-        ],
-        &format!("{PASSWORD}\n"),
+fn adding_a_caldav_account_locks_down_the_secret_and_list_never_prints_it() {
+    let temp = common::Temp::new("accounts", "caldav");
+    let add = common::add_caldav(
+        &temp,
+        "personal",
+        "http://127.0.0.1:9/dav/",
+        "kittens@example.com",
+        PASSWORD,
     );
     add.success();
-    assert_eq!(add.stdout, "account=personal added kind=fastmail\n");
+    assert_eq!(add.stdout, "account=personal added kind=caldav\n");
 
     let dir = temp.profile().join("secrets");
     assert_eq!(
@@ -45,58 +39,49 @@ fn adding_a_fastmail_account_locks_down_the_secret_and_list_never_prints_it() {
     list.success();
     assert_eq!(
         list.stdout,
-        "name=personal kind=caldav username=kittens@example.com url=https://caldav.fastmail.com/\n"
+        "name=personal kind=caldav username=kittens@example.com url=http://127.0.0.1:9/dav\n"
     );
     assert!(!list.stdout.contains(PASSWORD), "{}", list.stdout);
     assert!(!list.stderr.contains(PASSWORD), "{}", list.stderr);
 
     // A second account is listed after the first, sorted by name.
-    let other = common::run_with_stdin(
-        &temp.profile(),
-        None,
-        &[
-            "account",
-            "add",
-            "fastmail",
-            "archive",
-            "--user",
-            "kittens@example.com",
-            "--url",
-            "http://127.0.0.1:9/dav/",
-        ],
-        "second-secret\n",
+    let other = common::add_caldav(
+        &temp,
+        "archive",
+        "https://dav.example.com/",
+        "kittens@example.com",
+        "second-secret",
     );
     other.success();
     let list = common::run(&temp.profile(), None, &["account", "list"]);
     list.success();
     assert_eq!(
         list.stdout,
-        "name=archive kind=caldav username=kittens@example.com url=http://127.0.0.1:9/dav/\n\
-         name=personal kind=caldav username=kittens@example.com url=https://caldav.fastmail.com/\n"
+        "name=archive kind=caldav username=kittens@example.com url=https://dav.example.com\n\
+         name=personal kind=caldav username=kittens@example.com url=http://127.0.0.1:9/dav\n"
     );
+    assert!(!list.stdout.contains("second-secret"), "{}", list.stdout);
 }
 
 #[test]
 fn removing_an_account_removes_its_secret_and_reports_an_unknown_name() {
     let temp = common::Temp::new("accounts", "remove");
-    let add = common::run_with_stdin(
-        &temp.profile(),
-        None,
-        &[
-            "account",
-            "add",
-            "fastmail",
-            "personal",
-            "--user",
-            "me@example.com",
-        ],
-        "hunter2\n",
+    let add = common::add_caldav(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "hunter2",
     );
     add.success();
     let file = temp.profile().join("secrets").join("personal.json");
     assert!(file.is_file());
 
-    let remove = common::run(&temp.profile(), None, &["account", "remove", "personal"]);
+    let remove = common::run(
+        &temp.profile(),
+        Some(common::NOW),
+        &["account", "remove", "personal"],
+    );
     remove.success();
     assert_eq!(remove.stdout, "account=personal removed\n");
     assert!(!file.exists());
@@ -104,7 +89,11 @@ fn removing_an_account_removes_its_secret_and_reports_an_unknown_name() {
     list.success();
     assert_eq!(list.stdout, "");
 
-    let again = common::run(&temp.profile(), None, &["account", "remove", "personal"]);
+    let again = common::run(
+        &temp.profile(),
+        Some(common::NOW),
+        &["account", "remove", "personal"],
+    );
     again.failed();
     assert!(
         again.stderr.contains("there is no account named personal"),
@@ -119,18 +108,12 @@ fn removing_an_account_removes_its_secret_and_reports_an_unknown_name() {
 fn account_names_and_an_empty_password_are_refused_before_anything_is_stored() {
     let temp = common::Temp::new("accounts", "bad-names");
     for name in ["Personal", "work_1", "work 1", "", &"a".repeat(33)] {
-        let run = common::run_with_stdin(
-            &temp.profile(),
-            None,
-            &[
-                "account",
-                "add",
-                "fastmail",
-                name,
-                "--user",
-                "me@example.com",
-            ],
-            "hunter2\n",
+        let run = common::add_caldav(
+            &temp,
+            name,
+            "https://dav.example.com/",
+            "me@example.com",
+            "hunter2",
         );
         run.failed();
         assert!(
@@ -139,18 +122,12 @@ fn account_names_and_an_empty_password_are_refused_before_anything_is_stored() {
             run.stderr
         );
     }
-    let empty = common::run_with_stdin(
-        &temp.profile(),
-        None,
-        &[
-            "account",
-            "add",
-            "fastmail",
-            "personal",
-            "--user",
-            "me@example.com",
-        ],
-        "\n",
+    let empty = common::add_caldav(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "",
     );
     empty.failed();
     assert!(empty.stderr.contains("empty"), "{}", empty.stderr);
@@ -167,6 +144,72 @@ fn account_names_and_an_empty_password_are_refused_before_anything_is_stored() {
 }
 
 #[test]
+fn a_caldav_account_needs_an_explicit_url_and_a_brand_is_not_a_kind() {
+    let temp = common::Temp::new("accounts", "kinds");
+
+    // No default URL: --url is required.
+    let missing_url = common::run_with_stdin(
+        &temp.profile(),
+        None,
+        &[
+            "account",
+            "add",
+            "caldav",
+            "personal",
+            "--user",
+            "me@example.com",
+        ],
+        "hunter2\n",
+    );
+    missing_url.failed();
+    assert!(missing_url.stdout.is_empty(), "{}", missing_url.stdout);
+    assert!(
+        missing_url.stderr.contains("--url"),
+        "{}",
+        missing_url.stderr
+    );
+    assert_eq!(missing_url.stderr.lines().count(), 1);
+
+    // A brand is not a backend kind.
+    let brand = common::run_with_stdin(
+        &temp.profile(),
+        None,
+        &[
+            "account",
+            "add",
+            "fastmail",
+            "personal",
+            "--user",
+            "me@example.com",
+        ],
+        "hunter2\n",
+    );
+    brand.failed();
+    assert!(
+        brand.stderr.contains("unknown account kind"),
+        "{}",
+        brand.stderr
+    );
+    assert!(
+        brand.stderr.contains("google or caldav"),
+        "{}",
+        brand.stderr
+    );
+
+    // Nothing was stored by either refusal.
+    assert!(
+        !temp
+            .profile()
+            .join("secrets")
+            .join("personal.json")
+            .exists()
+    );
+    let list = common::run(&temp.profile(), None, &["account", "list"]);
+    list.success();
+    assert_eq!(list.stdout, "");
+}
+
+#[test]
 fn help_and_version_are_pure_data_on_stdout() {
     let temp = common::Temp::new("accounts", "help");
     let help = common::run(&temp.profile(), None, &["--help"]);
@@ -174,9 +217,17 @@ fn help_and_version_are_pure_data_on_stdout() {
     assert!(help.stdout.starts_with("whatsup <command>"));
     assert!(
         help.stdout
+            .contains("Calendar events from upstream accounts (kinds: google, caldav)")
+    );
+    assert!(
+        help.stdout
             .contains("account add google NAME --client-file FILE")
     );
-    assert!(help.stdout.contains("remind [--lead SPAN]"));
+    assert!(
+        help.stdout
+            .contains("account add caldav NAME --url URL --user USER")
+    );
+    assert!(help.stdout.contains("sync [--days N] [--account NAME]"));
     assert_eq!(help.stderr, "");
 
     let version = common::run(&temp.profile(), None, &["--version"]);

@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use whatsup_core::event::{Fetched, Window};
+use whatsup_core::feed::RETAIN_SECONDS;
 use whatsup_core::google::{self, GoogleEndpoints, GoogleSync};
 use whatsup_core::http::{self, SourceError};
 use whatsup_core::sync as core_sync;
@@ -14,7 +15,7 @@ use crate::secrets::Secrets;
 /// How much of the past every sync looks at.
 const PAST: i64 = 86_400;
 
-/// How far back `prune` forgets.
+/// How far back `prune` forgets events.
 const PRUNE_AFTER: i64 = 30 * 86_400;
 
 /// What one account's sync did.
@@ -25,11 +26,13 @@ pub struct Outcome {
     pub events: i64,
     pub upserted: i64,
     pub deleted: i64,
+    /// Calendars whose event fetch was partial or failed; nothing was deleted from them.
+    pub incomplete: Vec<String>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
 
-/// The window `sync` and the MCP `sync` tool cover: [now - 1 day, now + days days).
+/// The window `sync` covers: [now - 1 day, now + days days).
 pub fn window(now: i64, days: i64) -> Window {
     Window {
         start: now.saturating_sub(PAST),
@@ -37,19 +40,39 @@ pub fn window(now: i64, days: i64) -> Window {
     }
 }
 
-/// Syncs every stored account and prunes what is older than thirty days.
+/// Syncs every stored account, or only `only`, then prunes what is older than retention.
+///
+/// A name that no account has is an error: the caller asked for something that is not there.
 pub fn sync_all(
     store: &mut Store,
     secrets: &Secrets,
     now: i64,
     window: Window,
+    only: Option<&str>,
 ) -> std::result::Result<Vec<Outcome>, Box<dyn std::error::Error>> {
     let accounts = store.accounts()?;
-    let mut outcomes = Vec::with_capacity(accounts.len());
-    for account in &accounts {
+    let selected: Vec<&Account> = match only {
+        None => accounts.iter().collect(),
+        Some(name) => {
+            let matching: Vec<&Account> = accounts
+                .iter()
+                .filter(|account| account.name == name)
+                .collect();
+            if matching.is_empty() {
+                return Err(format!("there is no account named {name}").into());
+            }
+            matching
+        }
+    };
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for account in selected {
         outcomes.push(sync_account(store, secrets, account, window, now));
     }
-    store.prune(now.saturating_sub(PRUNE_AFTER))?;
+    // Past events go without a feed row: aging out of the cache is not an upstream change.
+    store.prune(
+        now.saturating_sub(PRUNE_AFTER),
+        now.saturating_sub(RETAIN_SECONDS),
+    )?;
     Ok(outcomes)
 }
 
@@ -66,15 +89,16 @@ pub fn print(outcomes: &[Outcome]) {
     }
 }
 
-/// `account=NAME ok=true events=N upserted=A deleted=B warnings=W`.
+/// `account=NAME ok=true events=N upserted=A deleted=B incomplete=I warnings=W`.
 pub fn summary_line(outcome: &Outcome) -> String {
     format!(
-        "account={} ok={} events={} upserted={} deleted={} warnings={}",
+        "account={} ok={} events={} upserted={} deleted={} incomplete={} warnings={}",
         outcome.account,
         outcome.ok,
         outcome.events,
         outcome.upserted,
         outcome.deleted,
+        outcome.incomplete.len(),
         outcome.warnings.len()
     )
 }
@@ -90,6 +114,7 @@ pub fn results_json(outcomes: &[Outcome]) -> Value {
                 "events": outcome.events,
                 "upserted": outcome.upserted,
                 "deleted": outcome.deleted,
+                "incomplete": outcome.incomplete,
                 "warnings": outcome.warnings,
             });
             if let Some(error) = &outcome.error
@@ -140,6 +165,7 @@ fn sync_account(
         events: state.events,
         upserted: plan.upsert.len() as i64,
         deleted: plan.delete.len() as i64,
+        incomplete: fetched.incomplete.clone(),
         warnings: fetched.warnings.clone(),
         error: None,
     };
@@ -173,6 +199,7 @@ fn failure(store: &mut Store, account: &Account, now: i64, sentence: String) -> 
         events: 0,
         upserted: 0,
         deleted: 0,
+        incomplete: Vec::new(),
         warnings: Vec::new(),
         error: Some(error),
     }

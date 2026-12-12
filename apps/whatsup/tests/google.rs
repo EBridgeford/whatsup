@@ -268,7 +268,7 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
     sync.success();
     assert_eq!(
         sync.stdout,
-        "account=work ok=true events=3 upserted=3 deleted=0 warnings=0\n"
+        "account=work ok=true events=3 upserted=3 deleted=0 incomplete=0 warnings=0\n"
     );
 
     let requests = fake.requests();
@@ -357,7 +357,7 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
     again.success();
     assert_eq!(
         again.stdout,
-        "account=work ok=true events=3 upserted=0 deleted=0 warnings=0\n"
+        "account=work ok=true events=3 upserted=0 deleted=0 incomplete=0 warnings=0\n"
     );
 }
 

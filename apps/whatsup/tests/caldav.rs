@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! Fastmail CalDAV end to end against a fake server: add, sync, dedup, delete.
+//! CalDAV end to end against a fake server: add, sync, reconcile, delete.
 
 mod common;
 
@@ -11,101 +11,44 @@ use whatsup_core::event::Status;
 use whatsup_core::time::parse_rfc3339;
 use whatsup_store::Reader;
 
-const PRINCIPAL: &str =
-    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/propfind_principal.xml");
-const HOME: &str =
-    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/propfind_home.xml");
-const CALENDARS: &str =
-    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/propfind_calendars.xml");
 const QUERY_DEFAULT: &str =
     include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_default.xml");
 const QUERY_PERSONAL: &str =
     include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_personal.xml");
 
-const XML: &str = "application/xml; charset=utf-8";
-const DEFAULT_CALENDAR: &str = "/dav/calendars/user/kittens@example.com/Default";
-const PERSONAL_CALENDAR: &str = "/dav/calendars/user/kittens@example.com/Personal";
 const UID: &str = "add65fb2-ebdb-455b-b346-8c8673064b27";
-
-/// Serves the CalDAV fixtures, with `default_answer` standing in for the Default REPORT.
-fn register(fake: &common::Fake, default_answer: &str) {
-    fake.on_path("PROPFIND", "/", 207, XML, PRINCIPAL);
-    fake.on_path(
-        "PROPFIND",
-        "/dav/principals/user/kittens@example.com/",
-        207,
-        XML,
-        HOME,
-    );
-    fake.on_path(
-        "PROPFIND",
-        "/dav/calendars/user/kittens@example.com/",
-        207,
-        XML,
-        CALENDARS,
-    );
-    fake.on_path(
-        "REPORT",
-        "/dav/calendars/user/kittens@example.com/Default/",
-        207,
-        XML,
-        default_answer,
-    );
-    fake.on_path(
-        "REPORT",
-        "/dav/calendars/user/kittens@example.com/Personal/",
-        207,
-        XML,
-        QUERY_PERSONAL,
-    );
-}
-
-/// The Default REPORT answer with the Ada's-birthday resource cut out.
-fn without_ada() -> String {
-    let marker = QUERY_DEFAULT.find("9b2f0c1e").unwrap();
-    let start = QUERY_DEFAULT[..marker].rfind("<D:response>").unwrap();
-    let close =
-        QUERY_DEFAULT[marker..].find("</D:response>").unwrap() + marker + "</D:response>".len();
-    format!("{}{}", &QUERY_DEFAULT[..start], &QUERY_DEFAULT[close..])
-}
+const PASSWORD: &str = "hunter2";
 
 #[test]
-fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
-    let temp = common::Temp::new("fastmail", "sync");
+fn caldav_sync_mirrors_the_server_and_reconciles_deleted_events() {
+    let temp = common::Temp::new("caldav", "sync");
     let fake = common::Fake::start();
-    register(&fake, QUERY_DEFAULT);
+    common::register_caldav(&fake, QUERY_DEFAULT, QUERY_PERSONAL);
 
-    let add = common::run_with_stdin(
-        &temp.profile(),
-        None,
-        &[
-            "account",
-            "add",
-            "fastmail",
-            "personal",
-            "--user",
-            "kittens@example.com",
-            "--url",
-            &fake.base(),
-        ],
-        "hunter2\n",
+    let add = common::add_caldav(
+        &temp,
+        "example",
+        &fake.base(),
+        "kittens@example.com",
+        PASSWORD,
     );
     add.success();
+    assert_eq!(add.stdout, "account=example added kind=caldav\n");
 
-    let secret = temp.profile().join("secrets").join("personal.json");
+    let secret = temp.profile().join("secrets").join("example.json");
     let text = std::fs::read_to_string(&secret).unwrap();
-    assert!(text.contains("hunter2"), "{text}");
+    assert!(text.contains(PASSWORD), "{text}");
 
     let sync = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
     sync.success();
     assert_eq!(
         sync.stdout,
-        "account=personal ok=true events=6 upserted=6 deleted=0 warnings=0\n"
+        "account=example ok=true events=6 upserted=6 deleted=0 incomplete=0 warnings=0\n"
     );
     assert_eq!(sync.stderr, "");
 
     // Every CalDAV request carried the Basic credentials.
-    let expected_auth = basic_auth("kittens@example.com", "hunter2");
+    let expected_auth = basic_auth("kittens@example.com", PASSWORD);
     let requests = fake.requests();
     assert!(requests.len() >= 5, "{} requests", requests.len());
     for request in &requests {
@@ -122,6 +65,13 @@ fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
             .iter()
             .any(|request| request.method == "REPORT" && request.body.contains("<C:expand"))
     );
+    // The account's own URL was the CalDAV root the binary was given.
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.target == "/" && request.method == "PROPFIND"),
+        "{requests:?}"
+    );
 
     let reader = Reader::open(&temp.profile()).unwrap();
     let events = reader.all_events().unwrap();
@@ -137,29 +87,33 @@ fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
         })
         .collect();
     let expected: BTreeSet<(String, String, String)> = [
-        (DEFAULT_CALENDAR, UID.to_owned(), "Weekly sync".to_owned()),
         (
-            DEFAULT_CALENDAR,
+            common::CALDAV_DEFAULT,
+            UID.to_owned(),
+            "Weekly sync".to_owned(),
+        ),
+        (
+            common::CALDAV_DEFAULT,
             format!("{UID}#20261216T200000Z"),
             "Weekly sync".to_owned(),
         ),
         (
-            DEFAULT_CALENDAR,
+            common::CALDAV_DEFAULT,
             format!("{UID}#20261217T200000Z"),
             "Weekly sync (moved)".to_owned(),
         ),
         (
-            DEFAULT_CALENDAR,
+            common::CALDAV_DEFAULT,
             format!("{UID}#20261218T200000Z"),
             "Weekly sync".to_owned(),
         ),
         (
-            DEFAULT_CALENDAR,
+            common::CALDAV_DEFAULT,
             "9b2f0c1e-5a4d-4e77-9c1b-2f8e6d0a3c11".to_owned(),
             "Ada's birthday".to_owned(),
         ),
         (
-            PERSONAL_CALENDAR,
+            common::CALDAV_PERSONAL,
             "6d0a3f8b-2c1e-4a7b-9f10-111213141516".to_owned(),
             "Dentist".to_owned(),
         ),
@@ -203,7 +157,10 @@ fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
         .collect();
     assert_eq!(
         ids,
-        vec![DEFAULT_CALENDAR.to_owned(), PERSONAL_CALENDAR.to_owned()]
+        vec![
+            common::CALDAV_DEFAULT.to_owned(),
+            common::CALDAV_PERSONAL.to_owned()
+        ]
     );
 
     // A second sync of unchanged data changes nothing.
@@ -211,17 +168,21 @@ fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
     again.success();
     assert_eq!(
         again.stdout,
-        "account=personal ok=true events=6 upserted=0 deleted=0 warnings=0\n"
+        "account=example ok=true events=6 upserted=0 deleted=0 incomplete=0 warnings=0\n"
     );
 
     // The server drops one resource; the next sync deletes the event it held.
     fake.reset();
-    register(&fake, &without_ada());
+    common::register_caldav(
+        &fake,
+        &common::without_resource(QUERY_DEFAULT, "9b2f0c1e"),
+        QUERY_PERSONAL,
+    );
     let dropped = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
     dropped.success();
     assert_eq!(
         dropped.stdout,
-        "account=personal ok=true events=5 upserted=0 deleted=1 warnings=0\n"
+        "account=example ok=true events=5 upserted=0 deleted=1 incomplete=0 warnings=0\n"
     );
     let reader = Reader::open(&temp.profile()).unwrap();
     let events = reader.all_events().unwrap();
@@ -233,8 +194,61 @@ fn fastmail_sync_mirrors_caldav_and_reconciles_deleted_events() {
 
     let state = reader.sync_states().unwrap();
     assert_eq!(state.len(), 1);
-    assert_eq!(state[0].account, "personal");
+    assert_eq!(state[0].account, "example");
     assert!(state[0].ok);
     assert_eq!(state[0].events, 5);
     assert_eq!(state[0].at, common::now_epoch());
+}
+
+#[test]
+fn syncing_one_named_account_leaves_the_others_alone() {
+    let temp = common::Temp::new("caldav", "one-account");
+    let fake = common::Fake::start();
+    common::register_caldav(&fake, QUERY_DEFAULT, QUERY_PERSONAL);
+
+    common::add_caldav(
+        &temp,
+        "example",
+        &fake.base(),
+        "kittens@example.com",
+        PASSWORD,
+    )
+    .success();
+    common::add_caldav(
+        &temp,
+        "other",
+        "http://127.0.0.1:9/dav",
+        "kittens@example.com",
+        PASSWORD,
+    )
+    .success();
+
+    let sync = common::run(
+        &temp.profile(),
+        Some(common::NOW),
+        &["sync", "--account", "example"],
+    );
+    sync.success();
+    assert_eq!(
+        sync.stdout,
+        "account=example ok=true events=6 upserted=6 deleted=0 incomplete=0 warnings=0\n"
+    );
+
+    let reader = Reader::open(&temp.profile()).unwrap();
+    let states = reader.sync_states().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].account, "example");
+
+    let unknown = common::run(
+        &temp.profile(),
+        Some(common::NOW),
+        &["sync", "--account", "nobody"],
+    );
+    unknown.failed();
+    assert_eq!(unknown.stdout, "");
+    assert!(
+        unknown.stderr.contains("there is no account named nobody"),
+        "{}",
+        unknown.stderr
+    );
 }

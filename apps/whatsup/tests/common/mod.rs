@@ -2,10 +2,10 @@
 
 #![allow(dead_code)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -390,4 +390,264 @@ pub const NOW: &str = "2026-12-12T12:00:00Z";
 /// The epoch of [`NOW`].
 pub fn now_epoch() -> i64 {
     whatsup_core::time::parse_rfc3339(NOW).unwrap()
+}
+
+/// The CalDAV fixtures the fake server answers during discovery.
+const PRINCIPAL_XML: &str =
+    include_str!("../../../../crates/whatsup-core/tests/fixtures/caldav/propfind_principal.xml");
+const HOME_XML: &str =
+    include_str!("../../../../crates/whatsup-core/tests/fixtures/caldav/propfind_home.xml");
+const CALENDARS_XML: &str =
+    include_str!("../../../../crates/whatsup-core/tests/fixtures/caldav/propfind_calendars.xml");
+
+/// The XML content type the fixtures use.
+pub const XML: &str = "application/xml; charset=utf-8";
+
+/// The two calendars the CalDAV fixtures list, by the id the sync stores.
+pub const CALDAV_DEFAULT: &str = "/dav/calendars/user/kittens@example.com/Default";
+pub const CALDAV_PERSONAL: &str = "/dav/calendars/user/kittens@example.com/Personal";
+
+/// Serves the three CalDAV discovery answers: principal, home set and calendar list.
+pub fn register_caldav_discovery(fake: &Fake) {
+    fake.on_path("PROPFIND", "/", 207, XML, PRINCIPAL_XML);
+    fake.on_path(
+        "PROPFIND",
+        "/dav/principals/user/kittens@example.com/",
+        207,
+        XML,
+        HOME_XML,
+    );
+    fake.on_path(
+        "PROPFIND",
+        "/dav/calendars/user/kittens@example.com/",
+        207,
+        XML,
+        CALENDARS_XML,
+    );
+}
+
+/// Serves one REPORT answer per fixture calendar.
+pub fn register_caldav_reports(fake: &Fake, default_answer: &str, personal_answer: &str) {
+    fake.on_path(
+        "REPORT",
+        &format!("{CALDAV_DEFAULT}/"),
+        207,
+        XML,
+        default_answer,
+    );
+    fake.on_path(
+        "REPORT",
+        &format!("{CALDAV_PERSONAL}/"),
+        207,
+        XML,
+        personal_answer,
+    );
+}
+
+/// Answers a REPORT for the Default calendar with `status` instead of a body.
+pub fn refuse_default_report(fake: &Fake, status: u16) {
+    fake.on_path(
+        "REPORT",
+        &format!("{CALDAV_DEFAULT}/"),
+        status,
+        "text/plain",
+        "refused",
+    );
+}
+
+/// Serves the whole CalDAV conversation with one answer per fixture calendar.
+pub fn register_caldav(fake: &Fake, default_answer: &str, personal_answer: &str) {
+    register_caldav_discovery(fake);
+    register_caldav_reports(fake, default_answer, personal_answer);
+}
+
+/// Adds a CalDAV account that points at `url`, with `password` on stdin.
+pub fn add_caldav(temp: &Temp, name: &str, url: &str, user: &str, password: &str) -> Run {
+    run_with_stdin(
+        &temp.profile(),
+        None,
+        &[
+            "account", "add", "caldav", name, "--url", url, "--user", user,
+        ],
+        &format!("{password}\n"),
+    )
+}
+
+/// `xml` with the `<D:response>` holding `needle` cut out, as a server that dropped a
+/// resource answers.
+pub fn without_resource(xml: &str, needle: &str) -> String {
+    let marker = xml
+        .find(needle)
+        .unwrap_or_else(|| panic!("the fixture has no {needle:?}"));
+    let start = xml[..marker].rfind("<D:response>").expect("no opening tag");
+    let close = xml[marker..].find("</D:response>").expect("no closing tag")
+        + marker
+        + "</D:response>".len();
+    format!("{}{}", &xml[..start], &xml[close..])
+}
+
+/// The `params._meta` block a real client sends: the one revision and the client identity.
+pub fn meta() -> serde_json::Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": whatsup_core::mcp::PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientInfo": {"name": "opencode", "version": "2.5.0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    })
+}
+
+/// A running `whatsup mcp` child: one JSON line in, one JSON line out.
+pub struct Mcp {
+    child: Option<Child>,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    ids: Vec<serde_json::Value>,
+}
+
+impl Mcp {
+    /// Starts `whatsup mcp` on `profile` with the clock fixed to `now`.
+    pub fn start(profile: &Path, now: &str) -> Mcp {
+        let mut child = Command::new(binary())
+            .arg("--profile")
+            .arg(profile)
+            .arg("--now")
+            .arg(now)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start whatsup mcp");
+        let stdin = child.stdin.take().expect("no mcp stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("no mcp stdout"));
+        Mcp {
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout,
+            ids: Vec::new(),
+        }
+    }
+
+    /// Writes one line and reads the one answer it produced.
+    pub fn ask(&mut self, line: &str) -> serde_json::Value {
+        {
+            let stdin = self.stdin.as_mut().expect("the mcp stdin is open");
+            writeln!(stdin, "{line}").expect("cannot write to the mcp server");
+            stdin.flush().expect("cannot flush the mcp server");
+        }
+        let mut answer = String::new();
+        self.stdout
+            .read_line(&mut answer)
+            .expect("cannot read the mcp answer");
+        let value: serde_json::Value = match serde_json::from_str(answer.trim_end()) {
+            Ok(value) => value,
+            Err(error) => panic!("stdout is not one JSON line ({error}): {answer:?}"),
+        };
+        assert_eq!(value["jsonrpc"], "2.0", "not a JSON-RPC answer: {value}");
+        self.ids
+            .push(value.get("id").cloned().unwrap_or(serde_json::Value::Null));
+        value
+    }
+
+    /// One request with its `_meta`, asserting the answer echoes the id.
+    pub fn request(
+        &mut self,
+        id: serde_json::Value,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let answer = self.ask(&message.to_string());
+        assert_eq!(answer["id"], id, "the answer lost the id: {answer}");
+        answer
+    }
+
+    /// One `tools/call`, returning its result object.
+    pub fn tool(
+        &mut self,
+        id: serde_json::Value,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let answer = self.request(
+            id,
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": arguments, "_meta": meta()}),
+        );
+        assert!(
+            answer.get("error").is_none(),
+            "the call was rejected: {answer}"
+        );
+        answer["result"].clone()
+    }
+
+    /// The structured content of a call that must succeed.
+    pub fn structured(
+        &mut self,
+        id: serde_json::Value,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let result = self.tool(id, name, arguments);
+        assert_eq!(result["isError"], false, "the call was refused: {result}");
+        result["structuredContent"].clone()
+    }
+
+    /// The sentence of a call that must be refused with `isError: true`.
+    pub fn refused(
+        &mut self,
+        id: serde_json::Value,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> String {
+        let result = self.tool(id, name, arguments);
+        assert_eq!(
+            result["isError"], true,
+            "the call was not refused: {result}"
+        );
+        assert!(
+            result.get("structuredContent").is_none(),
+            "a refusal carries no structured content: {result}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .expect("a refusal is one text")
+            .to_owned()
+    }
+
+    /// Closes stdin, so the server ends, and reports what else it printed.
+    pub fn finish(mut self) -> (ExitStatus, usize, String) {
+        drop(self.stdin.take());
+        let mut rest = String::new();
+        self.stdout
+            .read_to_string(&mut rest)
+            .expect("cannot drain the mcp stdout");
+        let mut child = self.child.take().expect("the mcp child is still here");
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .expect("no mcp stderr")
+            .read_to_string(&mut stderr)
+            .expect("cannot read the mcp stderr");
+        let status = child.wait().expect("cannot wait for the mcp server");
+        assert!(
+            rest.is_empty(),
+            "stdout carried lines no request asked for: {rest:?}"
+        );
+        (status, self.ids.len(), stderr)
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
 }

@@ -1,169 +1,225 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! The mcp command: the two lines OpenCode really sends, then the tools it calls.
+//! The mcp command: the two lines OpenCode really sends, then every tool of the final
+//! eight, all against the real binary and a fake CalDAV server.
 
 mod common;
 
-use std::io::{Read, Write};
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use whatsup_core::mcp::PROTOCOL_VERSION;
-use whatsup_core::time::parse_rfc3339;
 
 const DISCOVER_PROBE: &str = r#"{"jsonrpc":"2.0","id":"server-discover-probe-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"opencode","version":"2.5.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}},"roots":{},"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#;
 
 const TOOLS_LIST_PROBE: &str = r#"{"method":"tools/list","jsonrpc":"2.0","id":0,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"opencode","version":"2.5.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}},"roots":{},"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#;
 
-fn meta() -> Value {
-    json!({
-        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-        "io.modelcontextprotocol/clientInfo": {"name": "opencode", "version": "2.5.0"},
-        "io.modelcontextprotocol/clientCapabilities": {},
-    })
-}
+const QUERY_DEFAULT: &str =
+    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_default.xml");
+const QUERY_PERSONAL: &str =
+    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_personal.xml");
 
-fn call(id: i64, name: &str, arguments: Value) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments, "_meta": meta()},
-    })
-    .to_string()
-}
+const PASSWORD: &str = "hunter2-canary";
+const UID: &str = "add65fb2-ebdb-455b-b346-8c8673064b27";
+
+/// The eight tool names, in the order the server lists them.
+const TOOL_NAMES: [&str; 8] = [
+    "status",
+    "list_accounts",
+    "list_calendars",
+    "list_events",
+    "upcoming",
+    "get_event",
+    "list_changes",
+    "sync",
+];
 
 #[test]
-fn the_mcp_server_answers_the_opencode_transcript_and_marks_what_it_notifies() {
-    let temp = common::Temp::new("mcp", "transcript");
-    let log = temp.file("calls.txt");
-    let notifier = common::script(
-        temp.path(),
-        "notify.sh",
-        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", log.display()),
-    );
-    let start = parse_rfc3339("2026-12-12T12:30:00Z").unwrap();
-    let later = parse_rfc3339("2026-12-13T09:00:00Z").unwrap();
-    common::seed(
-        &temp.profile(),
+fn the_mcp_session_answers_the_opencode_transcript_and_every_tool() {
+    let temp = common::Temp::new("mcp", "session");
+    let fake = common::Fake::start();
+    common::register_caldav(&fake, QUERY_DEFAULT, QUERY_PERSONAL);
+    common::add_caldav(
+        &temp,
         "example",
-        &[
-            common::event("evt", "Standup", start, start + 1_800),
-            common::event("brunch", "Brunch", later, later + 3_600),
-        ],
-    );
+        &fake.base(),
+        "kittens@example.com",
+        PASSWORD,
+    )
+    .success();
 
-    let notify_arguments = json!({
-        "title": "Standup at noon",
-        "body": "Room 1",
-        "events": [{
-            "account": "example",
-            "calendar": "work",
-            "id": "evt",
-            "start": "2026-12-12T12:30:00Z",
-        }],
-    });
-    let lines = [
-        DISCOVER_PROBE.to_owned(),
-        TOOLS_LIST_PROBE.to_owned(),
-        call(1, "upcoming", json!({"hours": 24})),
-        call(2, "pending_reminders", json!({})),
-        call(3, "notify", notify_arguments),
-        call(4, "pending_reminders", json!({})),
-    ];
+    let mut mcp = common::Mcp::start(&temp.profile(), common::NOW);
 
-    let mut child = Command::new(common::binary())
-        .arg("--profile")
-        .arg(temp.profile())
-        .arg("--now")
-        .arg(common::NOW)
-        .args(["mcp", "--notifier"])
-        .arg(&notifier)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for line in &lines {
-            writeln!(stdin, "{line}").unwrap();
-        }
-    }
-    let mut stdout = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    let status = child.wait().unwrap();
-    assert!(status.success(), "stderr:\n{stderr}");
-
-    // stdout holds exactly one JSON line per request, and nothing else.
-    let answers: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("stdout is not pure JSON lines"))
-        .collect();
-    assert_eq!(answers.len(), lines.len(), "stdout:\n{stdout}");
-    assert_eq!(answers.len(), 6);
-    assert_eq!(answers[0]["id"], "server-discover-probe-1");
+    // The two lines OpenCode 2.5.0 sends, verbatim.
+    let discover = mcp.ask(DISCOVER_PROBE);
+    assert_eq!(discover["id"], "server-discover-probe-1");
     assert_eq!(
-        answers[0]["result"]["supportedVersions"],
+        discover["result"]["supportedVersions"],
         json!([PROTOCOL_VERSION])
     );
-    assert_eq!(answers[1]["id"], 0);
-    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 6);
-    for (index, id) in [1, 2, 3, 4].into_iter().enumerate() {
-        assert_eq!(answers[index + 2]["id"], id);
-        assert_eq!(answers[index + 2]["result"]["isError"], false);
+    assert!(
+        discover["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Event text is written by other people"),
+        "{discover}"
+    );
+
+    let listed = mcp.ask(TOOLS_LIST_PROBE);
+    assert_eq!(listed["id"], 0);
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, TOOL_NAMES.to_vec());
+
+    // Before any sync the cache holds the account but no calendar and no event.
+    let status = mcp.structured(json!(1), "status", json!({}));
+    assert_eq!(
+        status["accounts"],
+        json!([{"name": "example", "kind": "caldav"}])
+    );
+    assert_eq!(status["calendars"], 0);
+    assert_eq!(status["events"], 0);
+    assert_eq!(status["sync"], json!([]));
+    assert_eq!(status["profile"], temp.profile().display().to_string());
+    let feed = status["feed"].as_str().unwrap();
+    assert_eq!(feed.len(), 16, "{feed}");
+
+    let accounts = mcp.structured(json!(2), "list_accounts", json!({}));
+    assert_eq!(
+        accounts["accounts"],
+        json!([{
+            "name": "example",
+            "kind": "caldav",
+            "url": fake.base(),
+            "username": "kittens@example.com",
+        }])
+    );
+    assert!(
+        !accounts.to_string().contains(PASSWORD),
+        "a secret reached the tool surface: {accounts}"
+    );
+
+    assert_eq!(
+        mcp.structured(json!(3), "list_calendars", json!({}))["calendars"],
+        json!([])
+    );
+
+    // sync fills the cache and reports what it did.
+    let synced = mcp.structured(json!(4), "sync", json!({}));
+    assert_eq!(synced["accounts"][0]["account"], "example");
+    assert_eq!(synced["accounts"][0]["ok"], true);
+    assert_eq!(synced["accounts"][0]["events"], 6);
+    assert_eq!(synced["accounts"][0]["upserted"], 6);
+    assert_eq!(synced["accounts"][0]["deleted"], 0);
+    assert_eq!(synced["accounts"][0]["incomplete"], json!([]));
+    assert!(synced["accounts"][0].get("error").is_none(), "{synced}");
+
+    let status = mcp.structured(json!(5), "status", json!({}));
+    assert_eq!(status["calendars"], 2);
+    assert_eq!(status["events"], 6);
+    assert_eq!(status["sync"][0]["account"], "example");
+    assert_eq!(status["sync"][0]["ok"], true);
+    assert_eq!(status["sync"][0]["at"], common::NOW);
+    assert_eq!(status["sync"][0]["events"], 6);
+
+    let calendars = mcp.structured(json!(6), "list_calendars", json!({}));
+    assert_eq!(
+        calendars["calendars"],
+        json!([
+            {"account": "example", "id": common::CALDAV_DEFAULT, "name": "Default"},
+            {"account": "example", "id": common::CALDAV_PERSONAL, "name": "Personal"},
+        ])
+    );
+
+    // list_events over the fixture week leaves the cancelled instance out.
+    let listed = mcp.structured(
+        json!(7),
+        "list_events",
+        json!({"from": "2026-12-14T00:00:00Z", "to": "2026-12-27T00:00:00Z"}),
+    );
+    let events = listed["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5, "{listed}");
+    assert_eq!(listed["truncated"], false);
+    for event in events {
+        for identity in ["account", "calendar", "id", "start"] {
+            assert!(
+                event[identity].is_string(),
+                "{identity} is not carried by {event}"
+            );
+        }
     }
 
-    // upcoming sees both events within a day.
-    let upcoming = &answers[2]["result"]["structuredContent"]["events"];
-    assert_eq!(upcoming.as_array().unwrap().len(), 2, "{upcoming}");
-    assert_eq!(upcoming[0]["id"], "evt");
-    assert_eq!(upcoming[1]["id"], "brunch");
+    // upcoming pages by start instant, and chaining never repeats an event.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut arguments = json!({"hours": 744, "limit": 2});
+        if let Some(text) = &after {
+            arguments["after"] = json!(text);
+        }
+        let page = mcp.structured(json!(10 + pages), "upcoming", arguments);
+        for event in page["events"].as_array().unwrap() {
+            let id = event["id"].as_str().unwrap().to_owned();
+            assert!(seen.insert(id.clone()), "upcoming repeated {id}: {page}");
+        }
+        pages += 1;
+        assert!(pages < 6, "upcoming never ran out: {seen:?}");
+        if page["truncated"] == json!(false) {
+            break;
+        }
+        after = Some(page["next_after"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(seen.len(), 5, "{seen:?}");
 
-    // pending sees only the event inside the lead window.
-    let pending = &answers[3]["result"]["structuredContent"]["events"];
-    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
-    assert_eq!(pending[0]["id"], "evt");
-
-    // notify ran the notifier and marked the event.
-    assert_eq!(
-        answers[4]["result"]["structuredContent"],
-        json!({"notified": 1})
+    let one = mcp.structured(
+        json!(20),
+        "get_event",
+        json!({"account": "example", "calendar": common::CALDAV_DEFAULT, "id": UID}),
     );
-    let logged: Vec<String> = std::fs::read_to_string(&log)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(logged[0], "--app-name=whatsup");
-    assert_eq!(logged[1], "Standup at noon");
-    assert_eq!(logged[2], "Room 1");
+    assert_eq!(one["event"]["id"], UID);
+    assert_eq!(one["event"]["title"], "Weekly sync");
+    assert_eq!(one["event"]["start"], "2026-12-15T20:00:00Z");
+    assert_eq!(one["event"]["calendar"], common::CALDAV_DEFAULT);
 
-    // ... so a second pending_reminders is empty.
-    let after = &answers[5]["result"]["structuredContent"]["events"];
-    assert_eq!(after.as_array().unwrap().len(), 0, "{after}");
+    let changes = mcp.structured(json!(21), "list_changes", json!({}));
+    assert_eq!(changes["changes"].as_array().unwrap().len(), 6);
+    assert_eq!(changes["has_more"], false);
+    assert!(changes["cursor"].as_str().is_some(), "{changes}");
+
+    let again = mcp.structured(json!(22), "sync", json!({"account": "example"}));
+    assert_eq!(again["accounts"][0]["ok"], true);
+    assert_eq!(again["accounts"][0]["upserted"], 0);
+
+    assert_eq!(
+        mcp.refused(
+            json!(23),
+            "get_event",
+            json!({"account": "example", "calendar": common::CALDAV_DEFAULT, "id": "ghost"}),
+        ),
+        "No such event."
+    );
+
+    let (status, requests, stderr) = mcp.finish();
+    assert!(status.success(), "stderr:\n{stderr}");
+    assert_eq!(stderr, "", "the server wrote to stderr");
+    // Two probes plus eleven tool calls plus one per upcoming page.
+    assert_eq!(requests, 2 + 11 + pages);
 }
 
 #[test]
 fn mcp_exits_zero_on_eof_and_answers_blank_lines_with_nothing() {
     let temp = common::Temp::new("mcp", "eof");
-    common::seed(&temp.profile(), "example", &[]);
     let mut child = Command::new(common::binary())
         .arg("--profile")
         .arg(temp.profile())
-        .args(["mcp", "--notifier", "/bin/true"])
+        .args(["mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -180,12 +236,15 @@ fn mcp_exits_zero_on_eof_and_answers_blank_lines_with_nothing() {
         .unwrap();
     }
     let mut stdout = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
+    {
+        use std::io::Read;
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+    }
     let status = child.wait().unwrap();
     assert!(status.success());
     let answers: Vec<Value> = stdout

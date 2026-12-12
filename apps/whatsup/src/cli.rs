@@ -4,7 +4,7 @@
 //! [`Invocation`] (the global flags plus a [`Command`]) or one sentence saying what is
 //! wrong. Every value it accepts has been checked before the shell touches the world.
 
-use whatsup_core::time::{parse_rfc3339, parse_span};
+use whatsup_core::time::parse_rfc3339;
 
 /// The version `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -15,9 +15,6 @@ pub const DEFAULT_DAYS: i64 = 30;
 const MIN_DAYS: i64 = 1;
 const MAX_DAYS: i64 = 366;
 
-/// The CalDAV URL a Fastmail account gets when `--url` is absent.
-pub const DEFAULT_FASTMAIL_URL: &str = "https://caldav.fastmail.com/";
-
 /// Account names are at most this many characters.
 const MAX_NAME: usize = 32;
 
@@ -25,8 +22,8 @@ const MAX_NAME: usize = 32;
 pub const USAGE: &str = "\
 whatsup <command> [options]
 
-Calendar events from Google Calendar and Fastmail CalDAV into one local profile,
-with desktop reminders and a Model Context Protocol server.
+Calendar events from upstream accounts (kinds: google, caldav) into one local profile,
+exposed through a Model Context Protocol server.
 
 USAGE:
   whatsup [--profile PATH] [--now RFC3339] <command>
@@ -38,21 +35,17 @@ GLOBAL OPTIONS (before the command):
 COMMANDS:
   account add google NAME --client-file FILE [--api-base URL]
         Sign in to Google with a downloaded desktop-app client JSON and store the account.
-  account add fastmail NAME --user EMAIL [--url URL]
-        Store a Fastmail CalDAV account; the app password is read from stdin, one line.
-        The URL defaults to https://caldav.fastmail.com/
+  account add caldav NAME --url URL --user USER
+        Store a CalDAV account. --url is the server's CalDAV root and is required; there is
+        no default. The password is read from stdin, one line.
   account list
         Print one line per account: name=... kind=... username=... url=... (never secrets).
   account remove NAME
         Forget an account, its cached events and its stored secret.
-  sync [--days N]
-        Fetch every account into the cache over [now - 1 day, now + N days);
+  sync [--days N] [--account NAME]
+        Fetch every account, or only NAME, into the cache over [now - 1 day, now + N days);
         N is 1 to 366 and defaults to 30.
-  remind [--lead SPAN] [--no-sync] [--dry-run] [--notifier CMD]
-        Announce events that are due on the desktop. SPAN is like 45m, 2h or 7d and
-        defaults to 75m. CMD defaults to notify-send. --no-sync keeps the cache as it
-        is; --dry-run prints what would be announced and marks nothing.
-  mcp [--notifier CMD]
+  mcp
         Serve the Model Context Protocol on stdin and stdout.
 
   --help                Print this text.
@@ -71,7 +64,7 @@ pub enum Command {
         client_file: String,
         api_base: Option<String>,
     },
-    AccountAddFastmail {
+    AccountAddCaldav {
         name: String,
         user: String,
         url: String,
@@ -82,16 +75,9 @@ pub enum Command {
     },
     Sync {
         days: i64,
+        account: Option<String>,
     },
-    Remind {
-        lead: Option<i64>,
-        no_sync: bool,
-        dry_run: bool,
-        notifier: Option<String>,
-    },
-    Mcp {
-        notifier: Option<String>,
-    },
+    Mcp,
 }
 
 /// The global flags plus the command they apply to.
@@ -197,7 +183,6 @@ fn command(args: &[&str]) -> Result<Command, String> {
         ["--version"] => Ok(Command::Version),
         ["account", rest @ ..] => account_command(rest),
         ["sync", rest @ ..] => sync_command(rest),
-        ["remind", rest @ ..] => remind_command(rest),
         ["mcp", rest @ ..] => mcp_command(rest),
         [other, ..] => Err(format!("unknown command {other:?}; run `whatsup --help`")),
     }
@@ -207,10 +192,10 @@ fn account_command(args: &[&str]) -> Result<Command, String> {
     match args {
         [] => Err("`account` needs a command: add, list or remove".to_owned()),
         ["add", "google", name, rest @ ..] => google_command(name, rest),
-        ["add", "fastmail", name, rest @ ..] => fastmail_command(name, rest),
-        ["add"] => Err("`account add` needs a kind: google or fastmail".to_owned()),
+        ["add", "caldav", name, rest @ ..] => caldav_command(name, rest),
+        ["add"] => Err("`account add` needs a kind: google or caldav".to_owned()),
         ["add", other, ..] => Err(format!(
-            "unknown account kind {other:?}; use google or fastmail"
+            "unknown account kind {other:?}; use google or caldav"
         )),
         ["list"] => Ok(Command::AccountList),
         ["list", ..] => Err("`account list` takes no arguments".to_owned()),
@@ -267,7 +252,7 @@ fn google_command(name: &str, args: &[&str]) -> Result<Command, String> {
     })
 }
 
-fn fastmail_command(name: &str, args: &[&str]) -> Result<Command, String> {
+fn caldav_command(name: &str, args: &[&str]) -> Result<Command, String> {
     let name = account_name(name)?.to_owned();
     let mut user: Option<String> = None;
     let mut url: Option<String> = None;
@@ -277,40 +262,42 @@ fn fastmail_command(name: &str, args: &[&str]) -> Result<Command, String> {
             "--user" => match tail {
                 [value, tail @ ..] => {
                     if value.trim().is_empty() {
-                        return Err("--user needs an email address".to_owned());
+                        return Err("--user needs a user name".to_owned());
                     }
                     set_once("--user", &mut user, value)?;
                     rest = tail;
                 }
-                [] => return Err("--user needs an email address".to_owned()),
+                [] => return Err("--user needs a user name".to_owned()),
             },
             "--url" => match tail {
                 [value, tail @ ..] => {
-                    http_url("--url", value)?;
-                    set_once("--url", &mut url, value)?;
+                    let checked = http_url("--url", value)?;
+                    set_once("--url", &mut url, &checked)?;
                     rest = tail;
                 }
                 [] => return Err("--url needs a URL".to_owned()),
             },
             other => {
                 return Err(format!(
-                    "unknown argument {other:?} for `account add fastmail`"
+                    "unknown argument {other:?} for `account add caldav`"
                 ));
             }
         }
     }
     let Some(user) = user else {
-        return Err("`account add fastmail` needs --user EMAIL".to_owned());
+        return Err("`account add caldav` needs --user USER".to_owned());
     };
-    Ok(Command::AccountAddFastmail {
-        name,
-        user,
-        url: url.unwrap_or_else(|| DEFAULT_FASTMAIL_URL.to_owned()),
-    })
+    let Some(url) = url else {
+        return Err(
+            "`account add caldav` needs --url URL: there is no default CalDAV URL".to_owned(),
+        );
+    };
+    Ok(Command::AccountAddCaldav { name, user, url })
 }
 
 fn sync_command(args: &[&str]) -> Result<Command, String> {
     let mut days = DEFAULT_DAYS;
+    let mut account: Option<String> = None;
     let mut rest = args;
     let mut seen = false;
     while let [flag, tail @ ..] = rest {
@@ -326,72 +313,28 @@ fn sync_command(args: &[&str]) -> Result<Command, String> {
                 }
                 [] => return Err("--days needs a number of days".to_owned()),
             },
+            "--account" => match tail {
+                [value, tail @ ..] => {
+                    let name = account_name(value)?.to_owned();
+                    if account.is_some() {
+                        return Err("--account given twice".to_owned());
+                    }
+                    account = Some(name);
+                    rest = tail;
+                }
+                [] => return Err("--account needs an account name".to_owned()),
+            },
             other => return Err(format!("unknown argument {other:?} for `sync`")),
         }
     }
-    Ok(Command::Sync { days })
-}
-
-fn remind_command(args: &[&str]) -> Result<Command, String> {
-    let mut lead: Option<i64> = None;
-    let mut no_sync = false;
-    let mut dry_run = false;
-    let mut notifier: Option<String> = None;
-    let mut rest = args;
-    while let [flag, tail @ ..] = rest {
-        match *flag {
-            "--lead" => match tail {
-                [value, tail @ ..] => {
-                    if lead.is_some() {
-                        return Err("--lead given twice".to_owned());
-                    }
-                    lead = Some(parse_span(value).map_err(|error| format!("--lead {error}"))?);
-                    rest = tail;
-                }
-                [] => return Err("--lead needs a span such as 45m or 2h".to_owned()),
-            },
-            "--no-sync" => {
-                no_sync = true;
-                rest = tail;
-            }
-            "--dry-run" => {
-                dry_run = true;
-                rest = tail;
-            }
-            "--notifier" => match tail {
-                [value, tail @ ..] => {
-                    set_once("--notifier", &mut notifier, value)?;
-                    rest = tail;
-                }
-                [] => return Err("--notifier needs a command".to_owned()),
-            },
-            other => return Err(format!("unknown argument {other:?} for `remind`")),
-        }
-    }
-    Ok(Command::Remind {
-        lead,
-        no_sync,
-        dry_run,
-        notifier,
-    })
+    Ok(Command::Sync { days, account })
 }
 
 fn mcp_command(args: &[&str]) -> Result<Command, String> {
-    let mut notifier: Option<String> = None;
-    let mut rest = args;
-    while let [flag, tail @ ..] = rest {
-        match *flag {
-            "--notifier" => match tail {
-                [value, tail @ ..] => {
-                    set_once("--notifier", &mut notifier, value)?;
-                    rest = tail;
-                }
-                [] => return Err("--notifier needs a command".to_owned()),
-            },
-            other => return Err(format!("unknown argument {other:?} for `mcp`")),
-        }
+    match args {
+        [] => Ok(Command::Mcp),
+        [other, ..] => Err(format!("unknown argument {other:?} for `mcp`")),
     }
-    Ok(Command::Mcp { notifier })
 }
 
 #[cfg(test)]
@@ -414,6 +357,8 @@ mod tests {
                 .as_deref(),
             Some("/tmp/p")
         );
+        assert!(parse(&["--help", "extra"]).is_err());
+        assert!(parse(&["--version", "extra"]).is_err());
     }
 
     #[test]
@@ -430,7 +375,13 @@ mod tests {
             invocation.now,
             Some(whatsup_core::time::parse_rfc3339("2026-12-12T12:00:00Z").unwrap())
         );
-        assert_eq!(invocation.command, Command::Sync { days: 30 });
+        assert_eq!(
+            invocation.command,
+            Command::Sync {
+                days: 30,
+                account: None
+            }
+        );
         // Without globals.
         assert_eq!(parsed(&["sync"]).profile, None);
         // A global flag after the command is an error, not a silent extra.
@@ -485,62 +436,114 @@ mod tests {
                 "a",
                 "--api-base",
             ],
+            vec![
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "a",
+                "--api-base",
+                "ftp://example.com",
+            ],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn account_add_fastmail_defaults_the_url() {
+    fn account_add_caldav_requires_the_url() {
         assert_eq!(
             parsed(&[
                 "account",
                 "add",
-                "fastmail",
-                "personal",
-                "--user",
-                "kittens@example.com"
-            ])
-            .command,
-            Command::AccountAddFastmail {
-                name: "personal".to_owned(),
-                user: "kittens@example.com".to_owned(),
-                url: DEFAULT_FASTMAIL_URL.to_owned(),
-            }
-        );
-        assert_eq!(
-            parsed(&[
-                "account",
-                "add",
-                "fastmail",
-                "personal",
+                "caldav",
+                "home",
+                "--url",
+                "http://127.0.0.1:9/dav/",
                 "--user",
                 "kittens@example.com",
-                "--url",
-                "http://127.0.0.1:9/",
             ])
             .command,
-            Command::AccountAddFastmail {
-                name: "personal".to_owned(),
+            Command::AccountAddCaldav {
+                name: "home".to_owned(),
                 user: "kittens@example.com".to_owned(),
-                url: "http://127.0.0.1:9/".to_owned(),
+                url: "http://127.0.0.1:9/dav".to_owned(),
             }
         );
+        // Without --url there is no default: it is a usage error.
         for bad in [
-            vec!["account", "add", "fastmail", "personal"],
-            vec!["account", "add", "fastmail", "personal", "--user", "  "],
-            vec!["account", "add", "fastmail", "personal", "--user"],
             vec![
                 "account",
                 "add",
-                "fastmail",
-                "personal",
+                "caldav",
+                "home",
                 "--user",
-                "a@example.com",
+                "kittens@example.com",
+            ],
+            vec![
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--url",
+                "https://dav.example.com/",
+            ],
+            vec![
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--url",
+                "https://dav.example.com/",
+                "--user",
+                "  ",
+            ],
+            vec![
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--url",
+                "https://dav.example.com/",
+                "--user",
+                "a",
+                "--url",
+                "https://dav.example.com/",
+            ],
+            vec![
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--user",
+                "a",
                 "--url",
                 "ftp://example.com",
             ],
+            vec!["account", "add", "caldav", "home", "--url"],
         ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        let no_url = parse(&[
+            "account",
+            "add",
+            "caldav",
+            "home",
+            "--user",
+            "kittens@example.com",
+        ])
+        .unwrap_err();
+        assert!(no_url.contains("--url"), "{no_url}");
+    }
+
+    #[test]
+    fn account_kinds_are_the_backend_types_only() {
+        // A kind outside the backend types is refused, and the refusal names them.
+        let error = parse(&["account", "add", "icloud", "home", "--user", "a"]).unwrap_err();
+        assert!(error.contains("unknown account kind"), "{error}");
+        assert!(error.contains("google or caldav"), "{error}");
+        for bad in [vec!["account", "add"], vec!["account", "add", "google"]] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
@@ -558,8 +561,7 @@ mod tests {
             vec!["account"],
             vec!["account", "list", "extra"],
             vec!["account", "remove"],
-            vec!["account", "add"],
-            vec!["account", "add", "icloud", "x"],
+            vec!["account", "remove", "a", "b"],
             vec!["account", "frobnicate"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
@@ -567,79 +569,55 @@ mod tests {
     }
 
     #[test]
-    fn sync_days_are_checked() {
+    fn sync_days_and_account_are_checked() {
         assert_eq!(
             parsed(&["sync", "--days", "7"]).command,
-            Command::Sync { days: 7 }
+            Command::Sync {
+                days: 7,
+                account: None
+            }
         );
         assert_eq!(
             parsed(&["sync", "--days", "366"]).command,
-            Command::Sync { days: 366 }
+            Command::Sync {
+                days: 366,
+                account: None
+            }
         );
         assert_eq!(
-            parsed(&["sync", "--days", "1"]).command,
-            Command::Sync { days: 1 }
+            parsed(&["sync", "--account", "work"]).command,
+            Command::Sync {
+                days: 30,
+                account: Some("work".to_owned())
+            }
+        );
+        assert_eq!(
+            parsed(&["sync", "--days", "2", "--account", "work"]).command,
+            Command::Sync {
+                days: 2,
+                account: Some("work".to_owned())
+            }
         );
         for bad in ["0", "367", "-3", "abc", "2.5", ""] {
             assert!(parse(&["sync", "--days", bad]).is_err(), "{bad:?}");
         }
-        assert!(parse(&["sync", "--days"]).is_err());
-        assert!(parse(&["sync", "--weeks", "2"]).is_err());
-        assert!(parse(&["sync", "--days", "2", "--days", "3"]).is_err());
-    }
-
-    #[test]
-    fn remind_collects_all_its_flags() {
-        assert_eq!(
-            parsed(&["remind"]).command,
-            Command::Remind {
-                lead: None,
-                no_sync: false,
-                dry_run: false,
-                notifier: None,
-            }
-        );
-        assert_eq!(
-            parsed(&[
-                "remind",
-                "--lead",
-                "45m",
-                "--no-sync",
-                "--dry-run",
-                "--notifier",
-                "/bin/true",
-            ])
-            .command,
-            Command::Remind {
-                lead: Some(45 * 60),
-                no_sync: true,
-                dry_run: true,
-                notifier: Some("/bin/true".to_owned()),
-            }
-        );
         for bad in [
-            vec!["remind", "--lead"],
-            vec!["remind", "--lead", "0m"],
-            vec!["remind", "--lead", "soon"],
-            vec!["remind", "--notifier"],
-            vec!["remind", "--no-sync=yes"],
-            vec!["remind", "--notifier", "a", "--notifier", "b"],
+            vec!["sync", "--days"],
+            vec!["sync", "--weeks", "2"],
+            vec!["sync", "--days", "2", "--days", "3"],
+            vec!["sync", "--account"],
+            vec!["sync", "--account", "Work"],
+            vec!["sync", "--account", "a", "--account", "b"],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn mcp_takes_an_optional_notifier() {
-        assert_eq!(parsed(&["mcp"]).command, Command::Mcp { notifier: None });
-        assert_eq!(
-            parsed(&["mcp", "--notifier", "/bin/true"]).command,
-            Command::Mcp {
-                notifier: Some("/bin/true".to_owned())
-            }
-        );
-        assert!(parse(&["mcp", "--notifier"]).is_err());
+    fn mcp_takes_no_arguments() {
+        assert_eq!(parsed(&["mcp"]).command, Command::Mcp);
         assert!(parse(&["mcp", "extra"]).is_err());
+        assert!(parse(&["mcp", "--notifier", "/bin/true"]).is_err());
     }
 
     #[test]
@@ -649,6 +627,8 @@ mod tests {
             "missing a command; run `whatsup --help`"
         );
         assert!(parse(&["calendar"]).unwrap_err().contains("calendar"));
+        // The retired command is not one this build knows.
+        assert!(parse(&["remind"]).is_err());
         assert!(parse(&["--profile"]).unwrap_err().contains("--profile"));
         assert!(parse(&["--now", "tomorrow", "sync"]).is_err());
         assert!(parse(&["--now"]).is_err());
@@ -692,23 +672,30 @@ mod tests {
     }
 
     #[test]
-    fn usage_documents_every_command_and_global_flag() {
+    fn usage_documents_every_command_by_kind_and_global_flag() {
         for needle in [
             "whatsup [--profile PATH] [--now RFC3339] <command>",
+            "Calendar events from upstream accounts (kinds: google, caldav) into one local profile,",
             "--profile PATH",
             "--now RFC3339",
             "account add google NAME --client-file FILE [--api-base URL]",
-            "account add fastmail NAME --user EMAIL [--url URL]",
+            "account add caldav NAME --url URL --user USER",
             "account list",
             "account remove NAME",
-            "sync [--days N]",
-            "remind [--lead SPAN] [--no-sync] [--dry-run] [--notifier CMD]",
-            "mcp [--notifier CMD]",
+            "sync [--days N] [--account NAME]",
+            "mcp",
             "--help",
             "--version",
         ] {
             assert!(USAGE.contains(needle), "USAGE is missing {needle:?}");
         }
         assert!(USAGE.ends_with('\n'));
+        // The retired commands and the retired flag are gone from every surface.
+        for gone in ["remind", "notifier", "notif", "pending"] {
+            assert!(
+                !USAGE.to_ascii_lowercase().contains(gone),
+                "USAGE mentions {gone}"
+            );
+        }
     }
 }
