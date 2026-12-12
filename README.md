@@ -62,6 +62,11 @@ If the OAuth consent screen is left in "Testing", Google expires the refresh tok
 seven days and `whatsup sync` will say to sign in again. Publishing the consent screen
 (Google lists personal use as an exception to verification) avoids that.
 
+`--api-base URL` exists for testing against a local stand-in and is accepted only for this
+machine (`localhost`, `127.0.0.0/8`, `[::1]`). The rule is checked again before every
+request, so an account whose stored base names another host fails with a sentence instead
+of sending its sign-in there.
+
 ### `caldav` (any CalDAV server)
 
     printf '%s\n' "$PASSWORD" | whatsup account add caldav NAME --url URL --user USER [--access read-only|modify]
@@ -102,6 +107,12 @@ Secrets (the Google client and refresh token, the CalDAV password) are 0600 file
 `<profile>/secrets`, a directory of mode 0700. Each account names its secret by the
 reference in its definition (`file:NAME.json`). Secrets and references are never printed
 and never returned by a tool.
+
+Every change to `accounts.json`, `agent-clients.json` or a secret file is made while
+holding an exclusive lock on the profile directory: an advisory lock on the directory
+itself, with no lock file, so commands run at the same time do not lose each other's
+changes. Readers take no lock: each file is replaced by an atomic rename.
+
 ## Syncing
 
     whatsup sync [--days N] [--account NAME]
@@ -109,6 +120,17 @@ and never returned by a tool.
 Fetches each account over the window `[now - 1 day, now + N days)` (N defaults to 30) and
 reconciles it with the store in one transaction per account. The store is a cache of that
 rolling window: events that end more than 30 days ago are dropped.
+
+One account's fetch is stopped after 5 minutes of wall-clock time. That account's sync
+fails with this sentence, nothing is written or deleted for it, and the other accounts
+still sync:
+
+    limit: this account's sync was stopped after 5 minutes; nothing in the cache was changed
+
+A failed sync stores the request's URL without its query string and the HTTP status, and
+for the Google token endpoint only a fixed sentence or one of the standard OAuth error
+codes; text written by the server is not stored. `status`, `whatsupctl status` and the
+change feed's `account.trouble` show that sentence.
 
 The profile directory defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/whatsup`; pass
 `--profile PATH` before the command to use another.

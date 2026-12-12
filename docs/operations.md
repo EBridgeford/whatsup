@@ -142,6 +142,8 @@ again under the same name.
 | `the database at … was written by a different whatsup build …` | `schema` differs | `whatsup sync` |
 | `That cursor is from a different whatsup database …` | the database was recreated since the cursor was issued | read state with `list_events`, call `list_changes` without `after` |
 | `sign-in is needed again …` on sync | Google refresh token expired or was revoked | `whatsup account add google NAME --client-file FILE [--access …]` again |
+| `limit: this account's sync was stopped after 5 minutes …` | the server kept the sync going past the limit | run `whatsup sync` again; if it repeats, the server is slow or misbehaving |
+| `this account's API base is not on this machine …` | the account was added with `--api-base` naming another host | add the account again without `--api-base` |
 | `Creating events is off …` | the client has no grant, or the server was started without `--client` | a person runs `whatsup agents allow CLIENT` in a terminal |
 | `The account NAME is read-only …` | the account was added without `--access modify` | add it again with `--access modify` (Google asks for consent again) |
 
