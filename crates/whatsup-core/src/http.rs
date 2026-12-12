@@ -1,0 +1,232 @@
+//! Sans-IO HTTP: protocol machines emit requests, the shell performs them.
+
+/// An outgoing HTTP request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// An incoming HTTP response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Everything that can go wrong while talking to a calendar source.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    #[error("sign-in is needed again: {0}")]
+    Auth(String),
+    #[error("{url} answered {status}")]
+    Http { status: u16, url: String },
+    #[error("unreadable answer: {0}")]
+    Malformed(String),
+    #[error("network: {0}")]
+    Transport(String),
+    #[error("limit: {0}")]
+    Limit(String),
+}
+
+/// One turn of a protocol machine.
+pub enum Step<T> {
+    Send(HttpRequest),
+    Done(Result<T, SourceError>),
+}
+
+/// A sans-IO protocol machine: it asks for requests and receives their responses.
+pub trait Machine {
+    type Output;
+    fn step(&mut self, input: Option<HttpResponse>) -> Step<Self::Output>;
+}
+
+/// The request budget of `drive`.
+const MAX_REQUESTS: usize = 10_000;
+
+/// Runs `machine` against `send`: the first step sees `None`, every later step sees the
+/// response to the previous request. Stops with `SourceError::Limit` after 10_000 requests.
+pub fn drive<M: Machine>(
+    machine: &mut M,
+    send: &mut dyn FnMut(HttpRequest) -> Result<HttpResponse, SourceError>,
+) -> Result<M::Output, SourceError> {
+    let mut input = None;
+    let mut sent = 0usize;
+    loop {
+        match machine.step(input) {
+            Step::Done(out) => return out,
+            Step::Send(request) => {
+                if sent >= MAX_REQUESTS {
+                    return Err(SourceError::Limit(format!(
+                        "gave up after {MAX_REQUESTS} requests"
+                    )));
+                }
+                sent += 1;
+                input = Some(send(request)?);
+            }
+        }
+    }
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// RFC 3986 percent encoding: unreserved bytes stay, everything else becomes `%XX`
+/// (uppercase hex).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if is_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(
+                char::from_digit((b >> 4) as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit((b & 0x0f) as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+    out
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` escapes; invalid escapes and invalid UTF-8 are passed through lossily.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex_value(hi), hex_value(lo))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn request(url: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn response(status: u16) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Two steps: ask for one URL, then finish with the status it got back.
+    struct TwoStep {
+        asked: bool,
+    }
+
+    impl Machine for TwoStep {
+        type Output = u16;
+
+        fn step(&mut self, input: Option<HttpResponse>) -> Step<Self::Output> {
+            match input {
+                None if !self.asked => {
+                    self.asked = true;
+                    Step::Send(request("https://example.test/calendar"))
+                }
+                other => Step::Done(Ok(other.map(|r| r.status).unwrap_or(0))),
+            }
+        }
+    }
+
+    #[test]
+    fn drive_runs_a_two_step_machine() {
+        let mut machine = TwoStep { asked: false };
+        let mut urls = Vec::new();
+        let out = drive(&mut machine, &mut |req| {
+            urls.push(req.url);
+            Ok(response(204))
+        });
+        assert_eq!(out, Ok(204));
+        assert_eq!(urls, vec!["https://example.test/calendar".to_owned()]);
+    }
+
+    #[test]
+    fn drive_propagates_transport_errors() {
+        let mut machine = TwoStep { asked: false };
+        let out = drive(&mut machine, &mut |_req| {
+            Err(SourceError::Transport("connection refused".to_owned()))
+        });
+        assert_eq!(
+            out,
+            Err(SourceError::Transport("connection refused".to_owned()))
+        );
+    }
+
+    #[test]
+    fn drive_stops_after_the_budget() {
+        struct Greedy;
+        impl Machine for Greedy {
+            type Output = ();
+            fn step(&mut self, _input: Option<HttpResponse>) -> Step<()> {
+                Step::Send(request("https://example.test/"))
+            }
+        }
+        let mut machine = Greedy;
+        let mut calls = 0usize;
+        let out = drive(&mut machine, &mut |_req| {
+            calls += 1;
+            Ok(response(200))
+        });
+        assert!(matches!(out, Err(SourceError::Limit(_))));
+        assert_eq!(calls, MAX_REQUESTS);
+    }
+
+    #[test]
+    fn percent_encoding_keeps_unreserved_bytes() {
+        assert_eq!(percent_encode("AZaz09-._~"), "AZaz09-._~");
+        assert_eq!(percent_encode("a b/c?d=e&f"), "a%20b%2Fc%3Fd%3De%26f");
+        assert_eq!(percent_encode("café"), "caf%C3%A9");
+        assert_eq!(percent_encode(""), "");
+    }
+
+    #[test]
+    fn percent_decoding_recovers_text() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%FF"), "\u{fffd}");
+    }
+}
