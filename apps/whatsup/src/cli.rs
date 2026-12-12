@@ -7,6 +7,8 @@
 use whatsup_core::time::parse_rfc3339;
 use whatsup_store::Access;
 
+use crate::net;
+
 /// The version `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -208,15 +210,15 @@ fn set_once(flag: &str, slot: &mut Option<String>, value: &str) -> Result<(), St
     Ok(())
 }
 
-/// One http or https URL, without a trailing slash (callers append paths to it).
+/// One URL this machine may send to, without a trailing slash (callers append paths to it).
+///
+/// The rule is [`net::url_refusal`]'s, the one every outgoing request follows, so a URL that
+/// carries a user name or password, or a remote host over plain http, is a usage error here.
 fn http_url(flag: &str, value: &str) -> Result<String, String> {
     let trimmed = value.trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(format!(
-            "{flag} must be an http or https URL, not {value:?}"
-        ))
+    match net::url_refusal(trimmed) {
+        None => Ok(trimmed.to_owned()),
+        Some(sentence) => Err(format!("{flag}: {sentence}")),
     }
 }
 
@@ -726,6 +728,80 @@ mod tests {
         ])
         .unwrap_err();
         assert!(no_url.contains("--url"), "{no_url}");
+    }
+
+    #[test]
+    fn account_urls_follow_the_one_transport_rule() {
+        let userinfo = parse(&[
+            "account",
+            "add",
+            "caldav",
+            "home",
+            "--url",
+            "https://bob:URLPASS@127.0.0.1:9/dav/",
+            "--user",
+            "bob",
+        ])
+        .unwrap_err();
+        assert!(userinfo.contains("--url"), "{userinfo}");
+        assert!(userinfo.contains("user name or password"), "{userinfo}");
+        assert!(!userinfo.contains("URLPASS"), "{userinfo}");
+        assert!(!userinfo.contains("bob"), "{userinfo}");
+
+        let remote = parse(&[
+            "account",
+            "add",
+            "caldav",
+            "home",
+            "--url",
+            "http://example.com/dav/",
+            "--user",
+            "bob",
+        ])
+        .unwrap_err();
+        assert!(remote.contains("--url"), "{remote}");
+        assert!(
+            remote.contains("plain http is only accepted for this machine"),
+            "{remote}"
+        );
+        assert!(remote.contains("https"), "{remote}");
+
+        // The Google client's api base is held to the same rule, without echoing the secret.
+        let api = parse(&[
+            "account",
+            "add",
+            "google",
+            "work",
+            "--client-file",
+            "c.json",
+            "--api-base",
+            "https://bob:CLIENTSECRET@example.com/",
+        ])
+        .unwrap_err();
+        assert!(api.contains("--api-base"), "{api}");
+        assert!(api.contains("user name or password"), "{api}");
+        assert!(!api.contains("CLIENTSECRET"), "{api}");
+
+        // This machine over plain http stays accepted, and the trailing slash is still trimmed.
+        assert_eq!(
+            parsed(&[
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--url",
+                "http://127.0.0.1:9/dav/",
+                "--user",
+                "bob",
+            ])
+            .command,
+            Command::AccountAddCaldav {
+                name: "home".to_owned(),
+                user: "bob".to_owned(),
+                url: "http://127.0.0.1:9/dav".to_owned(),
+                access: Access::ReadOnly,
+            }
+        );
     }
 
     #[test]
