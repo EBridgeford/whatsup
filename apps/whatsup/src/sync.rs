@@ -86,12 +86,38 @@ pub fn print(outcomes: &[Outcome]) {
     for outcome in outcomes {
         println!("{}", summary_line(outcome));
         for warning in &outcome.warnings {
-            eprintln!("whatsup: {}: {warning}", outcome.account);
+            eprintln!("whatsup: {}: {}", outcome.account, terminal_text(warning));
         }
         if let Some(error) = &outcome.error {
-            eprintln!("whatsup: {}: {error}", outcome.account);
+            eprintln!("whatsup: {}: {}", outcome.account, terminal_text(error));
         }
     }
+}
+
+/// Upstream text as one line that cannot drive a terminal.
+///
+/// Warnings carry event UIDs, hrefs and error descriptions written by other people: a
+/// newline there would forge a second `whatsup:` line and an escape sequence
+/// could repaint the screen. Newlines, carriage returns and tabs become one space
+/// each; every other control character (C0, DEL and C1) and every bidirectional format
+/// character is dropped.
+fn terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .filter(|c| !c.is_control() && !is_directional_format(*c))
+        .collect()
+}
+
+/// Whether `c` is a Unicode bidirectional or line/paragraph format character
+/// that can reorder what a terminal shows.
+fn is_directional_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// `account=NAME ok=true events=N upserted=A deleted=B incomplete=I warnings=W`.
@@ -290,4 +316,38 @@ fn fetch_caldav(
         Box::new(Zones),
     );
     http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::terminal_text;
+
+    #[test]
+    fn newlines_and_tabs_become_one_space() {
+        let warning = "skipped e1@example.com\nwhatsup: fake\raccount: x: y\ttabbed";
+        let line = terminal_text(warning);
+        assert_eq!(
+            line,
+            "skipped e1@example.com whatsup: fake account: x: y tabbed"
+        );
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert!(!line.contains('\t'));
+    }
+
+    #[test]
+    fn escapes_and_controls_are_dropped() {
+        assert_eq!(terminal_text("\u{1b}[31mred"), "[31mred");
+        assert_eq!(terminal_text("a\u{9b}b"), "ab");
+        assert_eq!(terminal_text("a\u{7f}b"), "ab");
+        assert_eq!(terminal_text("a\u{202e}b"), "ab");
+        assert_eq!(terminal_text("a\u{200e}b\u{2066}c"), "abc");
+    }
+
+    #[test]
+    fn ordinary_text_is_unchanged() {
+        assert_eq!(terminal_text("Café ✨ 日本"), "Café ✨ 日本");
+    }
 }
