@@ -1,7 +1,9 @@
 //! Sans-IO HTTP: protocol machines emit requests, the shell performs them.
 
+use std::fmt;
+
 /// An outgoing HTTP request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
@@ -10,11 +12,68 @@ pub struct HttpRequest {
 }
 
 /// An incoming HTTP response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// Whether a header carries a credential, so its value must never be printed.
+fn is_secret_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    )
+}
+
+/// The headers with every secret value replaced, so `Debug` can print them.
+fn redacted(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = if is_secret_header(name) {
+                "<redacted>".to_owned()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
+/// A body's length, printed instead of the bytes themselves.
+struct BodyLen(usize);
+
+impl fmt::Debug for BodyLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
+/// Prints the request without its credentials: secret header values are replaced and the
+/// body appears only as its length.
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &redacted(&self.headers))
+            .field("body", &BodyLen(self.body.len()))
+            .finish()
+    }
+}
+
+/// Prints the response without its credentials: secret header values are replaced and the
+/// body appears only as its length.
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &redacted(&self.headers))
+            .field("body", &BodyLen(self.body.len()))
+            .finish()
+    }
 }
 
 /// Everything that can go wrong while talking to a calendar source.
@@ -214,6 +273,76 @@ mod tests {
         });
         assert!(matches!(out, Err(SourceError::Limit(_))));
         assert_eq!(calls, MAX_REQUESTS);
+    }
+
+    #[test]
+    fn debug_prints_a_request_without_its_secrets() {
+        let request = HttpRequest {
+            method: "POST".to_owned(),
+            url: "https://token.example.test/token".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "Bearer SECRET-MARK".to_owned()),
+                (
+                    "Content-Type".to_owned(),
+                    "application/x-www-form-urlencoded".to_owned(),
+                ),
+            ],
+            body: b"client_secret=SECRET-MARK".to_vec(),
+        };
+        for text in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(!text.contains("SECRET-MARK"), "{text}");
+            assert!(text.contains("POST"), "{text}");
+            assert!(text.contains("https://token.example.test/token"), "{text}");
+            assert!(text.contains("application/x-www-form-urlencoded"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(
+                text.contains(&format!("<{} bytes>", request.body.len())),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_every_secret_header_whatever_its_case() {
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://calendar.example.test/".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "SECRET-MARK 1".to_owned()),
+                ("PROXY-AUTHORIZATION".to_owned(), "SECRET-MARK 2".to_owned()),
+                ("Cookie".to_owned(), "SECRET-MARK 3".to_owned()),
+                ("set-cookie".to_owned(), "SECRET-MARK 4".to_owned()),
+                ("X-Trace".to_owned(), "visible".to_owned()),
+            ],
+            body: Vec::new(),
+        };
+        for text in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(!text.contains("SECRET-MARK"), "{text}");
+            assert!(text.contains("visible"), "{text}");
+            assert!(text.contains("0 bytes"), "{text}");
+        }
+    }
+
+    #[test]
+    fn debug_prints_a_response_without_its_secrets() {
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![
+                ("Set-Cookie".to_owned(), "SECRET-MARK".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            body: br#"{"refresh_token":"SECRET-MARK"}"#.to_vec(),
+        };
+        for text in [format!("{response:?}"), format!("{response:#?}")] {
+            assert!(!text.contains("SECRET-MARK"), "{text}");
+            assert!(text.contains("200"), "{text}");
+            assert!(text.contains("application/json"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(
+                text.contains(&format!("<{} bytes>", response.body.len())),
+                "{text}"
+            );
+        }
     }
 
     #[test]

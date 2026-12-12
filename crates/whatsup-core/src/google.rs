@@ -45,13 +45,37 @@ impl Default for GoogleEndpoints {
 }
 
 /// An OAuth answer from the token endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Token {
     pub access_token: String,
     pub expires_in: i64,
     pub refresh_token: Option<String>,
     /// The scopes the answer says were granted, when the endpoint names them.
     pub scope: Option<String>,
+}
+
+/// Prints as `<redacted>`, for the fields that carry credentials.
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Prints the token answer without its credentials.
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Token")
+            .field("access_token", &Redacted)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| Redacted),
+            )
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// Whether `token_scope` covers every space-separated scope in `wanted`.
@@ -910,6 +934,39 @@ mod tests {
             parse_token_response(&not_json),
             Err(SourceError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn debug_prints_a_token_without_its_secrets() {
+        let token = Token {
+            access_token: "SECRET-MARK-access".to_owned(),
+            expires_in: 3599,
+            refresh_token: Some("SECRET-MARK-refresh".to_owned()),
+            scope: Some("https://www.googleapis.com/auth/calendar.readonly".to_owned()),
+        };
+        let compact = format!("{token:?}");
+        assert!(compact.contains("access_token: <redacted>"), "{compact}");
+        assert!(
+            compact.contains("refresh_token: Some(<redacted>)"),
+            "{compact}"
+        );
+        for text in [compact, format!("{token:#?}")] {
+            assert!(!text.contains("SECRET-MARK"), "{text}");
+            assert!(text.contains("3599"), "{text}");
+            assert!(text.contains("calendar.readonly"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+        let without_refresh = Token {
+            refresh_token: None,
+            ..token
+        };
+        for text in [
+            format!("{without_refresh:?}"),
+            format!("{without_refresh:#?}"),
+        ] {
+            assert!(!text.contains("SECRET-MARK"), "{text}");
+            assert!(text.contains("None"), "{text}");
+        }
     }
 
     #[test]
