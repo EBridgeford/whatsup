@@ -7,9 +7,11 @@
 
 use serde_json::{Map, Value, json};
 use tear_pbt::prelude::*;
-use whatsup_core::event::{Calendar, Event, EventKey, Response, Status, Window};
+use whatsup_core::event::{Calendar, Event, EventKey, NewEvent, Response, Status, Window};
 use whatsup_core::feed::{Change, ChangeType, Cursor, FeedRow, check_cursor};
-use whatsup_core::mcp::{Backend, ChangePage, PROTOCOL_VERSION, handle_line, tools};
+use whatsup_core::mcp::{
+    Backend, ChangePage, PROTOCOL_VERSION, Tier, handle_line, tool_tier, tools,
+};
 use whatsup_core::render::{event_json, event_line};
 use whatsup_core::time::{
     FixedOffset, Offsets, days_from_civil, format_date, format_rfc3339_utc, local_midnight,
@@ -211,6 +213,7 @@ fn rows_from(events: &[Event]) -> Vec<FeedRow> {
 /// How many times each backend method ran.
 #[derive(Default)]
 struct Counts {
+    permit: usize,
     status: usize,
     accounts: usize,
     calendars: usize,
@@ -218,17 +221,20 @@ struct Counts {
     event: usize,
     changes: usize,
     sync: usize,
+    create: usize,
 }
 
 impl Counts {
     fn total(&self) -> usize {
-        self.status
+        self.permit
+            + self.status
             + self.accounts
             + self.calendars
             + self.events
             + self.event
             + self.changes
             + self.sync
+            + self.create
     }
 }
 
@@ -248,6 +254,9 @@ struct Fake {
     last_types: Vec<ChangeType>,
     last_account: Option<String>,
     last_limit: usize,
+    last_permit: Option<Tier>,
+    last_create: Option<(String, NewEvent)>,
+    write_permit: Option<String>,
     counts: Counts,
 }
 
@@ -266,6 +275,9 @@ fn fake() -> Fake {
         last_types: Vec::new(),
         last_account: None,
         last_limit: 0,
+        last_permit: None,
+        last_create: None,
+        write_permit: None,
         counts: Counts::default(),
     }
 }
@@ -273,6 +285,15 @@ fn fake() -> Fake {
 impl Backend for Fake {
     fn now(&self) -> i64 {
         self.now
+    }
+
+    fn permit(&mut self, tier: Tier) -> Result<(), String> {
+        self.counts.permit += 1;
+        self.last_permit = Some(tier);
+        match (&self.write_permit, tier) {
+            (Some(sentence), Tier::Write) => Err(sentence.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn offsets(&self) -> &dyn Offsets {
@@ -368,6 +389,12 @@ impl Backend for Fake {
     fn sync(&mut self, _account: Option<&str>) -> Result<Value, String> {
         self.counts.sync += 1;
         Ok(json!({"accounts": 0}))
+    }
+
+    fn create(&mut self, account: &str, new: &NewEvent) -> Result<Value, String> {
+        self.counts.create += 1;
+        self.last_create = Some((account.to_owned(), new.clone()));
+        Ok(json!({"status": "created", "account": account, "calendar": new.calendar}))
     }
 }
 
@@ -611,8 +638,67 @@ fn arbitrary_messages_get_a_consistent_answer() {
     .check();
 }
 
+/// The tool names `tools/list` offers, restated independently.
+const KNOWN_TOOLS: [&str; 9] = [
+    "status",
+    "list_accounts",
+    "list_calendars",
+    "list_events",
+    "upcoming",
+    "get_event",
+    "list_changes",
+    "sync",
+    "create_event",
+];
+
+/// Whether `arguments` could legitimately be a `create_event` call: only its seven
+/// fields, the five required ones strings, the times both instants or both dates, and
+/// the rules event creation states.
+fn valid_create_arguments(arguments: &Value) -> bool {
+    let Some(object) = arguments.as_object() else {
+        return false;
+    };
+    const FIELDS: [&str; 7] = [
+        "account",
+        "calendar",
+        "title",
+        "start",
+        "end",
+        "location",
+        "description",
+    ];
+    if object.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+        return false;
+    }
+    let text = |field: &str| object.get(field).and_then(Value::as_str);
+    let (Some(calendar), Some(title), Some(start), Some(end)) =
+        (text("calendar"), text("title"), text("start"), text("end"))
+    else {
+        return false;
+    };
+    if object.get("account").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    for field in ["location", "description"] {
+        if object.get(field).is_some_and(|value| !value.is_string()) {
+            return false;
+        }
+    }
+    if calendar.is_empty() || title.trim().is_empty() {
+        return false;
+    }
+    match (parse_rfc3339(start), parse_rfc3339(end)) {
+        (Ok(start), Ok(end)) => start <= end,
+        (Err(_), Err(_)) => match (parse_date(start), parse_date(end)) {
+            (Ok(start), Ok(end)) => start < end,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[test]
-fn only_sync_writes_and_only_a_valid_call_runs_it() {
+fn only_sync_and_create_write_and_only_a_valid_call_runs_them() {
     let names = gens::one_of([
         gens::constant_from([
             "status",
@@ -623,6 +709,7 @@ fn only_sync_writes_and_only_a_valid_call_runs_it() {
             "get_event",
             "list_changes",
             "sync",
+            "create_event",
             "Sync",
             "delete_all",
             "nope",
@@ -636,6 +723,13 @@ fn only_sync_writes_and_only_a_valid_call_runs_it() {
         |_cx, (name, arguments)| {
             let (answer, backend) = tool_call(&name, &arguments);
             assert!(backend.counts.sync <= 1, "sync ran twice");
+            assert!(backend.counts.create <= 1, "create ran twice");
+            let known = KNOWN_TOOLS.contains(&name.as_str());
+            assert_eq!(
+                backend.counts.permit,
+                usize::from(known),
+                "permit is asked once per known tool call, not for {name:?}"
+            );
             if backend.counts.sync > 0 {
                 assert_eq!(name, "sync", "sync ran for tool {name:?} with {arguments}");
                 assert!(
@@ -648,18 +742,22 @@ fn only_sync_writes_and_only_a_valid_call_runs_it() {
                     "a valid sync call did not sync: {arguments}"
                 );
             }
-            if ![
-                "status",
-                "list_accounts",
-                "list_calendars",
-                "list_events",
-                "upcoming",
-                "get_event",
-                "list_changes",
-                "sync",
-            ]
-            .contains(&name.as_str())
-            {
+            if backend.counts.create > 0 {
+                assert_eq!(
+                    name, "create_event",
+                    "create ran for tool {name:?} with {arguments}"
+                );
+                assert!(
+                    valid_create_arguments(&arguments),
+                    "create ran with invalid arguments {arguments}"
+                );
+            } else if name == "create_event" {
+                assert!(
+                    !valid_create_arguments(&arguments),
+                    "a valid create call did not create: {arguments}"
+                );
+            }
+            if !known {
                 assert_eq!(
                     answer["error"]["code"], -32602,
                     "an unknown tool must be rejected: {answer}"
@@ -671,6 +769,90 @@ fn only_sync_writes_and_only_a_valid_call_runs_it() {
     .check();
 }
 
+/// Plausible `create_event` arguments: the contract's fields carrying strings, near-miss
+/// dates and instants, numbers or nulls, and sometimes a field the tool does not know.
+fn create_arguments_gen() -> Gen<Value> {
+    let value = gens::one_of([
+        gens::string().max_len(10).map(Value::String),
+        gens::constant_from([
+            "2026-12-16",
+            "2026-12-17",
+            "2026-12-16T15:00:00Z",
+            "2026-12-16T09:00:00-06:00",
+            "2026-02-30",
+            "2026-12-16T25:00:00Z",
+            "",
+            "tomorrow",
+        ])
+        .map(|text| Value::String(text.to_owned())),
+        gens::i64_range(-2..=90_000).map(Value::from),
+        gens::bool().map(Value::Bool),
+        gens::constant(Value::Null),
+    ]);
+    let field = gens::constant_from([
+        "account",
+        "calendar",
+        "title",
+        "start",
+        "end",
+        "location",
+        "description",
+        "attendees",
+        "repeat",
+    ]);
+    gens::vec(gens::tuple((field, value)), 0..=7).map(|pairs| {
+        Value::Object(
+            pairs
+                .into_iter()
+                .map(|(field, value)| (field.to_owned(), value))
+                .collect(),
+        )
+    })
+}
+
+#[test]
+fn create_event_arguments_never_panic_the_server() {
+    property(create_arguments_gen(), |_cx, arguments| {
+        let mut backend = fake();
+        let answer = answer_of(&mut backend, call_message("create_event", &arguments));
+        let has_result = answer.get("result").is_some();
+        let has_error = answer.get("error").is_some();
+        assert!(has_result != has_error, "{arguments}: {answer}");
+        if has_error {
+            assert_eq!(answer["error"]["code"], -32602, "{arguments}: {answer}");
+        }
+        assert!(backend.counts.create <= 1, "create ran twice: {arguments}");
+        assert!(
+            backend.counts.total() <= 2,
+            "too many backend calls: {answer}"
+        );
+    })
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn a_write_refusal_never_runs_the_create() {
+    property(create_arguments_gen(), |_cx, arguments| {
+        let mut backend = fake();
+        backend.write_permit = Some("Creating events is off.".to_owned());
+        let answer = answer_of(&mut backend, call_message("create_event", &arguments));
+        let result = &answer["result"];
+        assert_eq!(result["isError"], true, "{arguments}: {answer}");
+        assert_eq!(
+            result["content"][0]["text"], "Creating events is off.",
+            "{arguments}: {answer}"
+        );
+        assert_eq!(backend.counts.create, 0, "a refusal created: {arguments}");
+        assert_eq!(
+            backend.counts.total(),
+            1,
+            "a refusal ran another method: {answer}"
+        );
+    })
+    .failure_dir("none")
+    .check();
+}
 #[test]
 fn no_revision_but_the_one_reaches_the_backend() {
     let tools = gens::constant_from([
@@ -807,7 +989,7 @@ fn every_tool_schema_is_closed_and_answers_or_names_a_required_field() {
             None => assert_eq!(answer["result"]["isError"], false, "{name}: {answer}"),
         }
     }
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 9);
 }
 
 // ---- P1: list_changes paging ------------------------------------------------------------
@@ -1154,7 +1336,7 @@ fn every_event_object_carries_its_identity() {
 // ---- P5: the tool list ------------------------------------------------------------------
 
 #[test]
-fn the_tool_list_is_unique_and_only_sync_writes() {
+fn the_tool_list_is_unique_and_its_tiers_are_deny_by_default() {
     let list = tools();
     let names: Vec<&str> = list
         .iter()
@@ -1170,7 +1352,8 @@ fn the_tool_list_is_unique_and_only_sync_writes() {
             "upcoming",
             "get_event",
             "list_changes",
-            "sync"
+            "sync",
+            "create_event"
         ]
     );
     let mut sorted = names.clone();
@@ -1179,17 +1362,55 @@ fn the_tool_list_is_unique_and_only_sync_writes() {
     assert_eq!(sorted.len(), names.len(), "tool names must be unique");
     for tool in &list {
         let name = tool["name"].as_str().unwrap();
+        let tier = tool_tier(name);
+        assert_eq!(
+            tier,
+            if name == "create_event" {
+                Tier::Write
+            } else {
+                Tier::Read
+            },
+            "{name}"
+        );
+        let writes = tier == Tier::Write;
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
-            json!(name != "sync"),
+            json!(!writes && name != "sync"),
             "{name}"
         );
         assert_eq!(
             tool["annotations"]["openWorldHint"],
-            json!(name == "sync"),
+            json!(writes || name == "sync"),
             "{name}"
         );
     }
+}
+
+#[test]
+fn every_name_outside_the_eight_read_tools_is_write() {
+    let read = [
+        "status",
+        "list_accounts",
+        "list_calendars",
+        "list_events",
+        "upcoming",
+        "get_event",
+        "list_changes",
+        "sync",
+    ];
+    let names = gens::one_of([
+        gens::constant_from(read).map(str::to_owned),
+        gens::string().max_len(24),
+    ]);
+    property(names, |_cx, name| {
+        if read.contains(&name.as_str()) {
+            assert_eq!(tool_tier(&name), Tier::Read, "{name:?}");
+        } else {
+            assert_eq!(tool_tier(&name), Tier::Write, "{name:?}");
+        }
+    })
+    .failure_dir("none")
+    .check();
 }
 
 #[test]

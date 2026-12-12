@@ -5,9 +5,11 @@
 //! transcripts copied verbatim from the only real client (OpenCode 2.5.0).
 
 use serde_json::{Value, json};
-use whatsup_core::event::{Calendar, Event, EventKey, Response, Status, Window};
+use whatsup_core::event::{Calendar, Event, EventKey, NewEvent, Response, Status, Window};
 use whatsup_core::feed::{Change, ChangeType, Cursor, CursorError, FeedRow, check_cursor};
-use whatsup_core::mcp::{Backend, ChangePage, INSTRUCTIONS, PROTOCOL_VERSION, handle_line, tools};
+use whatsup_core::mcp::{
+    Backend, ChangePage, INSTRUCTIONS, PROTOCOL_VERSION, Tier, handle_line, tool_tier, tools,
+};
 use whatsup_core::time::{FixedOffset, Offsets, days_from_civil};
 
 const WEEK: i64 = 7 * 86_400;
@@ -107,6 +109,12 @@ struct Fake {
     sync_error: Option<String>,
     /// Changes the next `sync` appends, one appending per call.
     sync_rows: Vec<Change>,
+    /// The sentence a `Write` permit is refused with; `Read` is always allowed.
+    write_permit: Option<String>,
+    permit_calls: Vec<Tier>,
+    create_value: Value,
+    create_error: Option<String>,
+    create_calls: Vec<(String, NewEvent)>,
     event_calls: Vec<(i64, i64, Option<String>)>,
     change_calls: Vec<ChangeCall>,
     sync_calls: Vec<Option<String>>,
@@ -134,6 +142,11 @@ fn fake() -> Fake {
         sync_value: json!({"accounts": 0, "events": 0}),
         sync_error: None,
         sync_rows: Vec::new(),
+        write_permit: None,
+        permit_calls: Vec::new(),
+        create_value: json!({"status": "created", "account": "a", "calendar": "c", "id": "i"}),
+        create_error: None,
+        create_calls: Vec::new(),
         event_calls: Vec::new(),
         change_calls: Vec::new(),
         sync_calls: Vec::new(),
@@ -187,6 +200,14 @@ impl Fake {
 impl Backend for Fake {
     fn now(&self) -> i64 {
         self.now
+    }
+
+    fn permit(&mut self, tier: Tier) -> Result<(), String> {
+        self.permit_calls.push(tier);
+        match (&self.write_permit, tier) {
+            (Some(sentence), Tier::Write) => Err(sentence.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn offsets(&self) -> &dyn Offsets {
@@ -310,6 +331,15 @@ impl Backend for Fake {
             self.push(change);
         }
         Ok(self.sync_value.clone())
+    }
+
+    fn create(&mut self, account: &str, new: &NewEvent) -> Result<Value, String> {
+        self.touched += 1;
+        self.create_calls.push((account.to_owned(), new.clone()));
+        match &self.create_error {
+            Some(sentence) => Err(sentence.clone()),
+            None => Ok(self.create_value.clone()),
+        }
     }
 }
 
@@ -555,6 +585,11 @@ fn instructions_say_what_the_server_is_and_warn_about_injection() {
     assert!(INSTRUCTIONS.contains("get_event"), "{INSTRUCTIONS}");
     assert!(INSTRUCTIONS.contains("list_changes"), "{INSTRUCTIONS}");
     assert!(INSTRUCTIONS.contains("cursor"), "{INSTRUCTIONS}");
+    assert!(INSTRUCTIONS.contains("create_event"), "{INSTRUCTIONS}");
+    assert!(
+        INSTRUCTIONS.contains("Creating events is off until a person allows this client"),
+        "{INSTRUCTIONS}"
+    );
     assert!(INSTRUCTIONS.split('.').count() >= 4, "{INSTRUCTIONS}");
 }
 
@@ -600,7 +635,7 @@ fn server_discover_reports_the_revision_cache_hints_and_instructions() {
 }
 
 #[test]
-fn tools_list_has_eight_distinct_tools() {
+fn tools_list_has_nine_distinct_tools() {
     let mut backend = fake();
     let result = result(&mut backend, "tools/list", json!({}));
     let list = result["tools"].as_array().unwrap();
@@ -618,7 +653,8 @@ fn tools_list_has_eight_distinct_tools() {
             "upcoming",
             "get_event",
             "list_changes",
-            "sync"
+            "sync",
+            "create_event"
         ]
     );
     let mut sorted = names.clone();
@@ -646,7 +682,7 @@ fn tools_list_has_eight_distinct_tools() {
 #[test]
 fn tool_schemas_are_closed_and_described() {
     let list = tools();
-    assert_eq!(list.len(), 8);
+    assert_eq!(list.len(), 9);
     for tool in &list {
         let name = tool["name"].as_str().unwrap();
         assert!(!tool["title"].as_str().unwrap().is_empty(), "{name}");
@@ -664,14 +700,15 @@ fn tool_schemas_are_closed_and_described() {
             );
             assert!(property["type"].is_string(), "{name}.{field} has no type");
         }
+        let writes = name == "create_event";
         assert_eq!(
             tool["annotations"]["readOnlyHint"],
-            json!(name != "sync"),
+            json!(!writes && name != "sync"),
             "{name}"
         );
         assert_eq!(
             tool["annotations"]["openWorldHint"],
-            json!(name == "sync"),
+            json!(writes || name == "sync"),
             "{name}"
         );
     }
@@ -727,6 +764,346 @@ fn tool_schemas_are_closed_and_described() {
     for gone in ["pending_reminders", "mark_notified", "notify"] {
         assert!(!rendered.contains(gone), "tool text mentions {gone}");
     }
+}
+
+#[test]
+fn create_event_is_a_write_with_the_contract_annotations_and_text() {
+    let list = tools();
+    let create = list
+        .iter()
+        .find(|tool| tool["name"] == "create_event")
+        .expect("create_event is offered");
+    assert_eq!(create["title"], "Create event");
+    assert_eq!(
+        create["annotations"],
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true,
+        })
+    );
+    let schema = &create["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["required"],
+        json!(["account", "calendar", "title", "start", "end"])
+    );
+    let properties = schema["properties"].as_object().unwrap();
+    let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "account",
+            "calendar",
+            "description",
+            "end",
+            "location",
+            "start",
+            "title"
+        ]
+    );
+    assert!(
+        properties["calendar"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("list_calendars")
+    );
+    let text = create["description"].as_str().unwrap();
+    for statement in [
+        "ONE event upstream",
+        "shared calendars",
+        "No attendees, no recurrence, and no update or delete",
+        "refused unless a person has allowed this client to create events",
+        "rights.remote_writes",
+        "creates nothing",
+        "\"exists\"",
+        "never writes its cache directly",
+        "syncs that account",
+        "30 days ahead",
+    ] {
+        assert!(
+            text.contains(statement),
+            "create_event does not say {statement:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn tool_tier_reads_the_eight_and_writes_everything_else() {
+    for name in [
+        "status",
+        "list_accounts",
+        "list_calendars",
+        "list_events",
+        "upcoming",
+        "get_event",
+        "list_changes",
+        "sync",
+    ] {
+        assert_eq!(tool_tier(name), Tier::Read, "{name}");
+    }
+    for name in [
+        "create_event",
+        "Create_event",
+        "delete_event",
+        "sync ",
+        " sync",
+        "future_tool",
+        "",
+    ] {
+        assert_eq!(tool_tier(name), Tier::Write, "{name:?}");
+    }
+}
+
+#[test]
+fn permit_is_asked_before_every_tool_call() {
+    let mut backend = fake();
+    let reads = [
+        ("status", json!({})),
+        ("list_accounts", json!({})),
+        ("list_calendars", json!({})),
+        ("list_events", json!({})),
+        ("upcoming", json!({})),
+        (
+            "get_event",
+            json!({"account": "a", "calendar": "c", "id": "i"}),
+        ),
+        ("list_changes", json!({})),
+        ("sync", json!({})),
+    ];
+    for (name, arguments) in reads {
+        let _ = call(&mut backend, name, arguments);
+    }
+    assert_eq!(backend.permit_calls, vec![Tier::Read; 8]);
+    let _ = call(&mut backend, "create_event", valid_create());
+    assert_eq!(backend.permit_calls.last(), Some(&Tier::Write));
+    assert_eq!(backend.permit_calls.len(), 9);
+
+    // An unknown name is rejected before any permit is asked.
+    let (code, message) = rejection(&mut backend, "nope", json!({}));
+    assert_eq!(code, -32602);
+    assert!(message.contains("nope"), "{message}");
+    assert_eq!(backend.permit_calls.len(), 9);
+}
+
+/// The arguments of a create the fake accepts, before any field is overridden.
+fn valid_create() -> Value {
+    json!({
+        "account": "me@example.com",
+        "calendar": "work",
+        "title": "Standup",
+        "start": "2026-12-16T15:00:00Z",
+        "end": "2026-12-16T16:00:00Z",
+    })
+}
+
+#[test]
+fn create_event_parses_a_timed_event() {
+    let mut backend = fake();
+    backend.create_value = json!({
+        "status": "created",
+        "account": "me@example.com",
+        "calendar": "work",
+        "id": "abc",
+        "event": {"id": "abc"},
+        "sync": {"accounts": 1},
+    });
+    let structured = tool(
+        &mut backend,
+        "create_event",
+        json!({
+            "account": "me@example.com",
+            "calendar": "work",
+            "title": "Standup",
+            "start": "2026-12-16T09:00:00-06:00",
+            "end": "2026-12-16T16:00:00Z",
+            "location": "Room 1",
+            "description": "Agenda in the shared doc",
+        }),
+    );
+    assert_eq!(
+        structured, backend.create_value,
+        "a granted create answers the backend's value"
+    );
+    assert_eq!(backend.permit_calls, vec![Tier::Write]);
+    assert_eq!(backend.create_calls.len(), 1);
+    let (account, new) = &backend.create_calls[0];
+    assert_eq!(account, "me@example.com");
+    assert_eq!(
+        new,
+        &NewEvent {
+            calendar: "work".to_owned(),
+            title: "Standup".to_owned(),
+            location: "Room 1".to_owned(),
+            description: "Agenda in the shared doc".to_owned(),
+            start: epoch(2026, 12, 16, 15, 0),
+            end: epoch(2026, 12, 16, 16, 0),
+            all_day: false,
+        }
+    );
+}
+
+#[test]
+fn create_event_parses_an_all_day_event() {
+    let mut backend = fake();
+    let structured = tool(
+        &mut backend,
+        "create_event",
+        json!({
+            "account": "me@example.com",
+            "calendar": "home",
+            "title": "Offsite",
+            "start": "2026-12-18",
+            "end": "2026-12-19",
+        }),
+    );
+    assert_eq!(structured, backend.create_value);
+    let (account, new) = &backend.create_calls[0];
+    assert_eq!(account, "me@example.com");
+    assert_eq!(
+        new,
+        &NewEvent {
+            calendar: "home".to_owned(),
+            title: "Offsite".to_owned(),
+            location: String::new(),
+            description: String::new(),
+            start: epoch(2026, 12, 18, 0, 0),
+            end: epoch(2026, 12, 19, 0, 0),
+            all_day: true,
+        }
+    );
+}
+
+#[test]
+fn create_event_rejects_invalid_arguments_without_creating() {
+    let mut backend = fake();
+    // Each case overrides one field of a valid timed create, or adds a field.
+    let overrides: Vec<(Value, &str)> = vec![
+        (json!({"start": "2026-12-18"}), "start and end"),
+        (json!({"end": "2026-12-18"}), "start and end"),
+        (json!({"start": "tomorrow"}), "start"),
+        (json!({"end": "2026-02-30T00:00:00Z"}), "end"),
+        (
+            json!({"start": "2026-12-16T17:00:00Z"}),
+            "end must not be before start",
+        ),
+        (json!({"title": "   "}), "title"),
+        (json!({"calendar": ""}), "calendar"),
+        (json!({"account": 3}), "account"),
+        (json!({"calendar": 3}), "calendar"),
+        (json!({"title": 3}), "title"),
+        (json!({"start": 3}), "start"),
+        (json!({"end": 3}), "end"),
+        (json!({"location": 3}), "location"),
+        (json!({"description": 3}), "description"),
+        (json!({"repeat": "weekly"}), "repeat"),
+        (json!({"attendees": []}), "attendees"),
+        (json!({"account": null}), "account"),
+    ];
+    for (overrides, needle) in overrides {
+        let mut arguments = valid_create();
+        if let (Some(target), Some(source)) = (arguments.as_object_mut(), overrides.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let (code, message) = rejection(&mut backend, "create_event", arguments.clone());
+        assert_eq!(code, -32602, "{arguments}");
+        assert!(message.contains(needle), "{arguments}: {message}");
+    }
+    // An all-day event whose end is not after its start is refused too.
+    for (start, end) in [("2026-12-18", "2026-12-18"), ("2026-12-19", "2026-12-18")] {
+        let answer = call(
+            &mut backend,
+            "create_event",
+            json!({
+                "account": "me@example.com",
+                "calendar": "work",
+                "title": "Offsite",
+                "start": start,
+                "end": end,
+            }),
+        );
+        assert_eq!(answer["error"]["code"], -32602, "{start}..{end}");
+        assert!(
+            answer["error"]["message"].as_str().unwrap().contains("end"),
+            "{start}..{end}: {answer}"
+        );
+    }
+    // A missing required field is named.
+    for (arguments, needle) in [
+        (
+            json!({"calendar": "work", "title": "t", "start": "2026-12-16T15:00:00Z", "end": "2026-12-16T16:00:00Z"}),
+            "account",
+        ),
+        (
+            json!({"account": "a", "title": "t", "start": "2026-12-16T15:00:00Z", "end": "2026-12-16T16:00:00Z"}),
+            "calendar",
+        ),
+        (
+            json!({"account": "a", "calendar": "c", "start": "2026-12-16T15:00:00Z", "end": "2026-12-16T16:00:00Z"}),
+            "title",
+        ),
+        (
+            json!({"account": "a", "calendar": "c", "title": "t", "end": "2026-12-16T16:00:00Z"}),
+            "start",
+        ),
+        (
+            json!({"account": "a", "calendar": "c", "title": "t", "start": "2026-12-16T15:00:00Z"}),
+            "end",
+        ),
+    ] {
+        let (code, message) = rejection(&mut backend, "create_event", arguments.clone());
+        assert_eq!(code, -32602, "{arguments}");
+        assert!(message.contains(needle), "{arguments}: {message}");
+    }
+    assert!(
+        backend.create_calls.is_empty(),
+        "no invalid call may create: {:?}",
+        backend.create_calls
+    );
+}
+
+#[test]
+fn a_tier_refusal_runs_nothing_else_of_the_backend() {
+    let mut backend = fake();
+    let sentence = "Creating events is off for the client op. Only a person can turn it on, by running `whatsup agents allow op` in a terminal.";
+    backend.write_permit = Some(sentence.to_owned());
+    assert_eq!(
+        refusal(&mut backend, "create_event", valid_create()),
+        sentence
+    );
+    assert_eq!(backend.permit_calls, vec![Tier::Write]);
+    assert_eq!(backend.touched, 0, "a refusal runs no other method");
+
+    // The tier check comes before the arguments: even a malformed create is refused.
+    assert_eq!(
+        refusal(&mut backend, "create_event", json!({"account": 3})),
+        sentence
+    );
+    assert_eq!(backend.permit_calls, vec![Tier::Write, Tier::Write]);
+    assert_eq!(backend.touched, 0);
+
+    // Read tools are still permitted; only Write is off.
+    let _ = call(&mut backend, "status", json!({}));
+    assert_eq!(backend.permit_calls.last(), Some(&Tier::Read));
+    assert_eq!(backend.touched, 1);
+}
+
+#[test]
+fn create_failure_is_a_refusal() {
+    let mut backend = fake();
+    backend.create_error = Some(
+        "The account me@example.com is read-only: whatsup may not create events in it.".to_owned(),
+    );
+    assert_eq!(
+        refusal(&mut backend, "create_event", valid_create()),
+        "The account me@example.com is read-only: whatsup may not create events in it."
+    );
+    assert_eq!(backend.create_calls.len(), 1);
 }
 
 #[test]
