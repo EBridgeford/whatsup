@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Tear properties for the hand-rolled MCP core and the event rendering every answer
-//! goes through: no input makes the server panic, no answer is more than one line, and
-//! no argument can reach the cache's writers by accident.
+//! goes through: no input makes the server panic, no answer is more than one line, no
+//! argument can reach the cache's writers by accident, and no revision but
+//! [PROTOCOL_VERSION] reaches the backend at all.
 
 use serde_json::{Map, Value, json};
 use tear_pbt::prelude::*;
 use whatsup_core::event::{Event, EventKey, NotifiedKey, Response, Status, Window};
-use whatsup_core::mcp::{Backend, handle_line, tools};
+use whatsup_core::mcp::{Backend, PROTOCOL_VERSION, handle_line, tools};
 use whatsup_core::render::{event_json, event_line};
 use whatsup_core::time::{
     FixedOffset, Offsets, format_date, format_rfc3339_utc, parse_date, parse_rfc3339,
@@ -29,6 +30,9 @@ struct Fake {
     last_events: Vec<Event>,
     last_window: (i64, i64),
     pending: Vec<Event>,
+    status_calls: usize,
+    event_calls: usize,
+    pending_calls: usize,
     sync_calls: usize,
     notify_calls: usize,
     notified: Vec<NotifiedKey>,
@@ -42,9 +46,23 @@ fn fake() -> Fake {
         last_events: Vec::new(),
         last_window: (0, 0),
         pending: Vec::new(),
+        status_calls: 0,
+        event_calls: 0,
+        pending_calls: 0,
         sync_calls: 0,
         notify_calls: 0,
         notified: Vec::new(),
+    }
+}
+
+impl Fake {
+    /// How many backend methods were called at all, of any kind.
+    fn touched(&self) -> usize {
+        self.status_calls
+            + self.event_calls
+            + self.pending_calls
+            + self.sync_calls
+            + self.notify_calls
     }
 }
 
@@ -58,10 +76,12 @@ impl Backend for Fake {
     }
 
     fn status(&mut self) -> Result<Value, String> {
+        self.status_calls += 1;
         Ok(json!({"accounts": [], "events": self.events.len()}))
     }
 
     fn events(&mut self, from: i64, to: i64, query: Option<&str>) -> Result<Vec<Event>, String> {
+        self.event_calls += 1;
         self.last_window = (from, to);
         let window = Window {
             start: from,
@@ -88,6 +108,7 @@ impl Backend for Fake {
     }
 
     fn pending(&mut self, _lead: Option<i64>) -> Result<Vec<Event>, String> {
+        self.pending_calls += 1;
         Ok(self.pending.clone())
     }
 
@@ -210,7 +231,21 @@ fn value_gen() -> Gen<Value> {
     .max_depth(2)
 }
 
-/// A request-shaped message: sometimes valid, sometimes missing or spoiling a part.
+/// The `params._meta` block with the given revision in it, as a client sends it.
+fn meta(revision: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": revision,
+        "io.modelcontextprotocol/clientInfo": {"name": "opencode", "version": "2.5.0"},
+        "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {"form": {}, "url": {}},
+            "roots": {},
+            "extensions": {"io.modelcontextprotocol/events": {}},
+        },
+    })
+}
+
+/// A request-shaped message: sometimes valid, sometimes missing or spoiling a part,
+/// including the `_meta` revision a stateless client must carry.
 fn request_gen() -> Gen<Value> {
     gens::tuple((
         gens::one_of([
@@ -229,14 +264,27 @@ fn request_gen() -> Gen<Value> {
             "nope",
         ]),
         value_gen(),
+        gens::option(gens::constant_from([
+            PROTOCOL_VERSION,
+            "2025-11-25",
+            "2025-06-18",
+            "",
+        ])),
     ))
-    .map(|(id, version, method, params)| {
+    .map(|(id, version, method, params, revision)| {
         let mut object = Map::new();
         if let Some(version) = version {
             object.insert("jsonrpc".to_owned(), Value::from(version));
         }
         object.insert("id".to_owned(), id);
         object.insert("method".to_owned(), Value::from(method));
+        let params = match (params, revision) {
+            (Value::Object(mut fields), Some(revision)) => {
+                fields.insert("_meta".to_owned(), meta(revision));
+                Value::Object(fields)
+            }
+            (params, _) => params,
+        };
         object.insert("params".to_owned(), params);
         Value::Object(object)
     })
@@ -248,7 +296,7 @@ fn tool_call(name: &str, arguments: &Value) -> (Value, Fake) {
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
+        "params": {"name": name, "arguments": arguments, "_meta": meta(PROTOCOL_VERSION)},
     });
     let text = serde_json::to_string(&message).unwrap();
     let mut backend = fake();
@@ -432,6 +480,113 @@ fn only_sync_and_notify_reach_the_backend() {
 }
 
 #[test]
+fn no_revision_but_the_one_reaches_the_backend() {
+    let tools = gens::constant_from([
+        "status",
+        "list_events",
+        "upcoming",
+        "pending_reminders",
+        "sync",
+        "notify",
+    ]);
+    let methods = gens::constant_from([
+        "tools/call",
+        "tools/list",
+        "server/discover",
+        "ping",
+        "nope",
+    ]);
+    property(
+        gens::tuple((
+            gens::string()
+                .max_len(12)
+                .filter(|revision| revision != PROTOCOL_VERSION),
+            tools,
+            value_gen(),
+            methods,
+        )),
+        |_cx, (revision, name, arguments, method)| {
+            let params = if method == "tools/call" {
+                json!({"name": name, "arguments": arguments, "_meta": meta(&revision)})
+            } else {
+                json!({"_meta": meta(&revision)})
+            };
+            let message = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            let text = serde_json::to_string(&message).unwrap();
+            let mut backend = fake();
+            let out = handle_line(&text, &mut backend).expect("a request is answered");
+            assert!(!out.contains('\n'), "two lines in one answer: {out:?}");
+            let answer: Value = serde_json::from_str(&out).unwrap();
+            assert!(answer.get("result").is_none(), "{revision:?}: {out}");
+            assert_eq!(answer["error"]["code"], -32022, "{revision:?}: {out}");
+            assert_eq!(
+                answer["error"]["message"],
+                format!("whatsup speaks only MCP revision {PROTOCOL_VERSION}."),
+                "{revision:?}: {out}"
+            );
+            assert_eq!(
+                answer["error"]["data"]["supported"],
+                json!([PROTOCOL_VERSION]),
+                "{revision:?}: {out}"
+            );
+            assert_eq!(answer["error"]["data"]["requested"], revision, "{out}");
+            assert_eq!(
+                backend.touched(),
+                0,
+                "revision {revision:?} ran a backend method: {out}"
+            );
+        },
+    )
+    .failure_dir("none")
+    .check();
+}
+
+/// A params object with arbitrary extra fields, as a sloppy client might send.
+fn params_gen() -> Gen<Value> {
+    gens::vec(gens::tuple((gens::string().max_len(8), value_gen())), 0..=3)
+        .map(|fields| Value::Object(fields.into_iter().collect()))
+}
+
+#[test]
+fn the_one_revision_never_gets_a_revision_error() {
+    property(
+        gens::tuple((
+            gens::constant_from(["ping", "tools/list", "server/discover", "nope"]),
+            params_gen(),
+        )),
+        |_cx, (method, params)| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": with_meta(params),
+            });
+            let text = serde_json::to_string(&message).unwrap();
+            let mut backend = fake();
+            let out = handle_line(&text, &mut backend).expect("a request is answered");
+            let answer: Value = serde_json::from_str(&out).unwrap();
+            assert_ne!(
+                answer["error"]["code"], -32022,
+                "the one revision was refused: {out}"
+            );
+        },
+    )
+    .failure_dir("none")
+    .check();
+}
+
+/// Adds the `_meta` block naming [PROTOCOL_VERSION] to a params object, when it is one.
+fn with_meta(params: Value) -> Value {
+    match params {
+        Value::Object(mut fields) => {
+            fields.insert("_meta".to_owned(), meta(PROTOCOL_VERSION));
+            Value::Object(fields)
+        }
+        other => other,
+    }
+}
+
+#[test]
 fn list_events_truncates_in_backend_order_within_the_window() {
     let instant = gens::i64_range(FIRST_DAY * 86_400..=LAST_DAY * 86_400);
     property(
@@ -454,7 +609,11 @@ fn list_events_truncates_in_backend_order_within_the_window() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "list_events", "arguments": arguments},
+                "params": {
+                    "name": "list_events",
+                    "arguments": arguments,
+                    "_meta": meta(PROTOCOL_VERSION),
+                },
             });
             let text = serde_json::to_string(&message).unwrap();
             let out = handle_line(&text, &mut backend).expect("a request is answered");

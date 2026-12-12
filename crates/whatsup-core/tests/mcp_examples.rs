@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! Example-driven tests for the hand-rolled MCP core: every method, every tool,
-//! every JSON-RPC error code, version negotiation and one realistic session.
+//! every JSON-RPC error code, the one revision it speaks, and transcripts copied
+//! verbatim from the only real client (OpenCode 2.5.0).
 
 use serde_json::{Value, json};
 use whatsup_core::event::{Event, EventKey, NotifiedKey, Response, Status, Window};
-use whatsup_core::mcp::{Backend, INSTRUCTIONS, PROTOCOL_VERSIONS, handle_line, tools};
+use whatsup_core::mcp::{Backend, INSTRUCTIONS, PROTOCOL_VERSION, handle_line, tools};
 use whatsup_core::time::{FixedOffset, Offsets, days_from_civil, parse_rfc3339};
 
 const WEEK: i64 = 7 * 86_400;
@@ -173,10 +174,45 @@ fn answer(backend: &mut Fake, line: &str) -> Option<Value> {
     Some(value)
 }
 
-/// Sends a request and returns its whole answer object.
-fn ask(backend: &mut Fake, id: Value, method: &str, params: Value) -> Value {
+/// The `params._meta` block OpenCode 2.5.0 sends with every request: the revision this
+/// server speaks, the client's identity and the client's capabilities.
+fn client_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientInfo": {"name": "opencode", "version": "2.5.0"},
+        "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {"form": {}, "url": {}},
+            "roots": {},
+            "extensions": {"io.modelcontextprotocol/events": {}},
+        },
+    })
+}
+
+/// Adds the `_meta` block every real request carries to a params object.
+fn with_meta(params: Value) -> Value {
+    match params {
+        Value::Object(mut object) => {
+            object.insert("_meta".to_owned(), client_meta());
+            Value::Object(object)
+        }
+        other => other,
+    }
+}
+
+/// One request message carrying the `_meta` block.
+fn request(id: Value, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": with_meta(params)})
+}
+
+/// Sends one request with exactly the params given and returns its whole answer.
+fn raw_ask(backend: &mut Fake, id: Value, method: &str, params: Value) -> Value {
     let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     send(backend, message).expect("a request is answered")
+}
+
+/// Sends one request carrying the usual `_meta` block and returns its whole answer.
+fn ask(backend: &mut Fake, id: Value, method: &str, params: Value) -> Value {
+    send(backend, request(id, method, params)).expect("a request is answered")
 }
 
 /// The result of a request that must succeed.
@@ -236,35 +272,128 @@ fn rejection(backend: &mut Fake, name: &str, arguments: Value) -> (i64, String) 
 }
 
 #[test]
-fn initialize_echoes_every_supported_version() {
-    let mut backend = fake();
-    for version in PROTOCOL_VERSIONS {
-        let result = result(
-            &mut backend,
-            "initialize",
-            json!({"protocolVersion": version}),
-        );
-        assert_eq!(result["protocolVersion"], version);
-        assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
-        assert_eq!(result["serverInfo"]["name"], "whatsup");
-        assert_eq!(result["serverInfo"]["title"], "whatsup");
-        assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(result["instructions"], INSTRUCTIONS);
-    }
-}
-
-#[test]
-fn initialize_falls_back_to_the_previous_revision() {
+fn initialize_is_refused_as_a_retired_handshake() {
     let mut backend = fake();
     for params in [
-        json!({}),
+        json!({"protocolVersion": "2025-11-25"}),
         json!({"protocolVersion": "1999-01-01"}),
         json!({"protocolVersion": 20250728}),
         json!({"protocolVersion": null}),
+        json!({}),
     ] {
-        let result = result(&mut backend, "initialize", params);
-        assert_eq!(result["protocolVersion"], "2025-11-25");
+        let answer = raw_ask(&mut backend, json!(3), "initialize", params.clone());
+        assert!(answer.get("result").is_none(), "{params}: {answer}");
+        assert_eq!(answer["id"], 3, "{params}: {answer}");
+        assert_eq!(answer["error"]["code"], -32022, "{params}: {answer}");
+        assert_eq!(
+            answer["error"]["message"], "whatsup speaks only MCP revision 2026-07-28.",
+            "{params}: {answer}"
+        );
+        assert_eq!(
+            answer["error"]["data"],
+            json!({
+                "supported": ["2026-07-28"],
+                "requested": params.get("protocolVersion").cloned().unwrap_or(Value::Null),
+            }),
+            "{params}: {answer}"
+        );
     }
+    // Even a handshake that names the right revision is refused: the handshake is gone.
+    let answer = ask(
+        &mut backend,
+        json!(3),
+        "initialize",
+        json!({"protocolVersion": PROTOCOL_VERSION}),
+    );
+    assert_eq!(answer["error"]["code"], -32022);
+    assert_eq!(answer["error"]["data"]["requested"], PROTOCOL_VERSION);
+    assert_eq!(backend.sync_calls, 0);
+    assert_eq!(backend.notify_calls, 0);
+}
+
+#[test]
+fn a_request_without_the_meta_revision_is_refused_and_runs_nothing() {
+    let mut backend = fake();
+    for (method, params) in [
+        ("ping", json!({})),
+        ("tools/list", json!({})),
+        ("server/discover", json!({})),
+        ("tools/call", json!({"name": "sync", "arguments": {}})),
+        (
+            "tools/call",
+            json!({"name": "notify", "arguments": {"title": "t", "body": ""}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "list_events", "arguments": {}}),
+        ),
+        (
+            "tools/call",
+            json!({"name": "pending_reminders", "arguments": {}}),
+        ),
+    ] {
+        let answer = raw_ask(&mut backend, json!(4), method, params.clone());
+        assert!(
+            answer.get("result").is_none(),
+            "{method} {params}: {answer}"
+        );
+        assert_eq!(answer["id"], 4, "{method} {params}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], -32022,
+            "{method} {params}: {answer}"
+        );
+        assert_eq!(
+            answer["error"]["message"], "whatsup speaks only MCP revision 2026-07-28.",
+            "{method} {params}: {answer}"
+        );
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"supported": ["2026-07-28"], "requested": null}),
+            "{method} {params}: {answer}"
+        );
+    }
+    assert_eq!(backend.sync_calls, 0, "a refused request must not sync");
+    assert_eq!(backend.notify_calls, 0, "a refused request must not notify");
+    assert_eq!(
+        backend.event_calls.len(),
+        0,
+        "a refused request must not list"
+    );
+    assert_eq!(
+        backend.pending_leads.len(),
+        0,
+        "a refused request must not pend"
+    );
+}
+
+#[test]
+fn a_wrong_revision_is_refused_and_echoed() {
+    let mut backend = fake();
+    for wrong in [
+        json!("2025-11-25"),
+        json!("2025-06-18"),
+        json!("2026-07-29"),
+        json!("2026-07-28 "),
+        json!(""),
+        json!(20260728),
+        json!(null),
+        json!({"version": "2026-07-28"}),
+    ] {
+        let params = json!({
+            "name": "sync",
+            "arguments": {},
+            "_meta": {"io.modelcontextprotocol/protocolVersion": wrong},
+        });
+        let answer = raw_ask(&mut backend, json!(5), "tools/call", params);
+        assert!(answer.get("result").is_none(), "{wrong}: {answer}");
+        assert_eq!(answer["error"]["code"], -32022, "{wrong}: {answer}");
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"supported": ["2026-07-28"], "requested": wrong}),
+            "{wrong}: {answer}"
+        );
+    }
+    assert_eq!(backend.sync_calls, 0, "a wrong revision must not sync");
 }
 
 #[test]
@@ -278,24 +407,45 @@ fn instructions_say_what_the_server_is_and_warn_about_injection() {
 }
 
 #[test]
-fn ping_is_an_empty_result() {
+fn ping_is_an_empty_complete_result() {
     let mut backend = fake();
     let result = result(&mut backend, "ping", json!({}));
-    assert_eq!(result, json!({}));
+    let mut keys: Vec<&str> = result
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["_meta", "resultType"]);
+    assert_eq!(result["resultType"], "complete");
     assert_eq!(backend.sync_calls, 0);
     assert_eq!(backend.notify_calls, 0);
 }
 
 #[test]
-fn server_discover_reports_versions_capabilities_and_instructions() {
+fn server_discover_reports_the_revision_cache_hints_and_instructions() {
     let mut backend = fake();
     let result = result(&mut backend, "server/discover", json!({}));
-    assert_eq!(
-        result["supportedVersions"],
-        json!(PROTOCOL_VERSIONS.to_vec())
-    );
+    assert_eq!(result["supportedVersions"], json!([PROTOCOL_VERSION]));
     assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
     assert_eq!(result["instructions"], INSTRUCTIONS);
+    assert_eq!(result["ttlMs"], json!(3_600_000));
+    assert!(
+        result["ttlMs"].is_number(),
+        "OpenCode needs a numeric ttlMs"
+    );
+    assert_eq!(result["cacheScope"], "private");
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({
+            "name": "whatsup",
+            "title": "whatsup",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    );
+    assert_eq!(backend.sync_calls, 0);
 }
 
 #[test]
@@ -322,6 +472,22 @@ fn tools_list_has_six_distinct_tools() {
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), names.len(), "tool names must be unique");
+    assert_eq!(result["ttlMs"], json!(300_000));
+    assert!(
+        result["ttlMs"].is_number(),
+        "OpenCode needs a numeric ttlMs"
+    );
+    assert_eq!(result["cacheScope"], "private");
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({
+            "name": "whatsup",
+            "title": "whatsup",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    );
+    assert_eq!(backend.sync_calls, 0);
 }
 
 #[test]
@@ -860,37 +1026,51 @@ fn tools_call_validates_its_envelope() {
 }
 
 #[test]
-fn stateless_meta_marks_results_complete() {
+fn every_result_is_complete_and_names_the_server() {
     let mut backend = fake();
-    let meta = json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}});
-    let answer = ask(&mut backend, json!(1), "tools/list", meta.clone());
-    assert_eq!(answer["result"]["resultType"], "complete");
-    let answer = ask(
-        &mut backend,
-        json!(2),
-        "tools/call",
-        json!({"name": "status", "arguments": {}, "_meta": meta["_meta"].clone()}),
-    );
-    assert_eq!(answer["result"]["resultType"], "complete");
-    assert!(answer["result"]["structuredContent"].is_object());
+    backend.sync_error = Some("me@example.com: sign-in is needed again".to_owned());
+    let results = [
+        result(&mut backend, "ping", json!({})),
+        result(&mut backend, "server/discover", json!({})),
+        result(&mut backend, "tools/list", json!({})),
+        result(
+            &mut backend,
+            "tools/call",
+            json!({"name": "status", "arguments": {}}),
+        ),
+        result(
+            &mut backend,
+            "tools/call",
+            json!({"name": "notify", "arguments": {"title": "Hi", "body": ""}}),
+        ),
+        // A tool that refused is still a result.
+        result(
+            &mut backend,
+            "tools/call",
+            json!({"name": "sync", "arguments": {}}),
+        ),
+    ];
+    for result in &results {
+        assert_eq!(result["resultType"], "complete", "{result}");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"],
+            json!({
+                "name": "whatsup",
+                "title": "whatsup",
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+            "{result}"
+        );
+    }
+    assert_eq!(results[4]["isError"], false);
+    assert_eq!(results[5]["isError"], true);
 
-    let answer = ask(&mut backend, json!(3), "tools/list", json!({}));
-    assert!(answer["result"].get("resultType").is_none());
-    let answer = ask(
-        &mut backend,
-        json!(4),
-        "tools/list",
-        json!({"_meta": {"something/else": "1"}}),
-    );
-    assert!(answer["result"].get("resultType").is_none());
-    let answer = ask(
-        &mut backend,
-        json!(5),
-        "nope",
-        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
-    );
+    // An error is not a result: it carries neither resultType nor server information.
+    let answer = ask(&mut backend, json!(6), "prompts/list", json!({}));
     assert_eq!(answer["error"]["code"], -32601);
+    assert!(answer.get("result").is_none());
     assert!(answer["error"].get("resultType").is_none());
+    assert!(answer["error"].get("_meta").is_none());
 }
 
 #[test]
@@ -953,45 +1133,51 @@ fn a_full_session_reads_and_writes() {
     )];
 
     let mut steps = 0;
-    let mut step = |backend: &mut Fake, text: &str| -> Option<Value> {
+    let mut step = |backend: &mut Fake, message: Value| -> Option<Value> {
         steps += 1;
-        answer(backend, text)
+        send(backend, message)
     };
 
-    // 1. initialize, negotiated to the revision the client asked for.
+    // 1. server/discover, as a stateless client opens a session.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"opencode","version":"1.0"}}}"#,
+        request(json!(1), "server/discover", json!({})),
     )
     .unwrap();
     assert_eq!(answered["id"], 1);
-    assert_eq!(answered["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(answered["result"]["serverInfo"]["name"], "whatsup");
+    assert_eq!(
+        answered["result"]["supportedVersions"],
+        json!([PROTOCOL_VERSION])
+    );
+    assert_eq!(answered["result"]["ttlMs"], json!(3_600_000));
+    assert_eq!(answered["result"]["resultType"], "complete");
 
-    // 2. the client confirms; nothing comes back.
+    // 2. a notification has no id and gets no answer.
     assert_eq!(
         step(
             &mut backend,
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
         ),
         None
     );
 
     // 3. tools/list.
-    let answered = step(
-        &mut backend,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-    )
-    .unwrap();
+    let answered = step(&mut backend, request(json!(2), "tools/list", json!({}))).unwrap();
     assert_eq!(
         answered["result"]["tools"].as_array().unwrap().len(),
         tools().len()
     );
+    assert_eq!(answered["result"]["ttlMs"], json!(300_000));
+    assert_eq!(answered["result"]["cacheScope"], "private");
 
     // 4. status.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#,
+        request(
+            json!(3),
+            "tools/call",
+            json!({"name": "status", "arguments": {}}),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1002,7 +1188,18 @@ fn a_full_session_reads_and_writes() {
     // 5. list_events over two days, cut down to one event.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_events","arguments":{"from":"2026-12-16T00:00:00Z","to":"2026-12-18T00:00:00Z","limit":1}}}"#,
+        request(
+            json!(4),
+            "tools/call",
+            json!({
+                "name": "list_events",
+                "arguments": {
+                    "from": "2026-12-16T00:00:00Z",
+                    "to": "2026-12-18T00:00:00Z",
+                    "limit": 1,
+                },
+            }),
+        ),
     )
     .unwrap();
     let result = &answered["result"];
@@ -1024,7 +1221,11 @@ fn a_full_session_reads_and_writes() {
     // 6. upcoming, default 24 hours: only the event later today.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"upcoming","arguments":{}}}"#,
+        request(
+            json!(5),
+            "tools/call",
+            json!({"name": "upcoming", "arguments": {}}),
+        ),
     )
     .unwrap();
     let events = answered["result"]["structuredContent"]["events"]
@@ -1036,7 +1237,11 @@ fn a_full_session_reads_and_writes() {
     // 7. pending reminders with a custom lead.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pending_reminders","arguments":{"lead_minutes":30}}}"#,
+        request(
+            json!(6),
+            "tools/call",
+            json!({"name": "pending_reminders", "arguments": {"lead_minutes": 30}}),
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1048,14 +1253,30 @@ fn a_full_session_reads_and_writes() {
     // 8. notify about that event: the notification and the dedup record.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"notify","arguments":{"title":"Standup at 09:00","body":"Room 1","events":[{"account":"me@example.com","calendar":"work","id":"e1","start":"2026-12-16T15:00:00Z"}]}}}"#,
+        request(
+            json!(7),
+            "tools/call",
+            json!({
+                "name": "notify",
+                "arguments": {
+                    "title": "Standup at 09:00",
+                    "body": "Room 1",
+                    "events": [{
+                        "account": "me@example.com",
+                        "calendar": "work",
+                        "id": "e1",
+                        "start": "2026-12-16T15:00:00Z",
+                    }],
+                },
+            }),
+        ),
     )
     .unwrap();
     assert_eq!(
         answered["result"]["structuredContent"],
         json!({"notified": 1})
     );
-    assert_eq!(backend.notify_calls, 1);
+    assert_eq!(backend.notify_calls, 1, "no earlier request may notify");
     assert_eq!(backend.notified.len(), 1);
     assert_eq!(
         backend.notified[0].start,
@@ -1065,35 +1286,117 @@ fn a_full_session_reads_and_writes() {
     // 9. sync.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sync","arguments":{}}}"#,
+        request(
+            json!(8),
+            "tools/call",
+            json!({"name": "sync", "arguments": {}}),
+        ),
     )
     .unwrap();
     assert_eq!(answered["result"]["isError"], false);
+    assert_eq!(backend.sync_calls, 1, "no earlier request may sync");
 
-    // 10. ping.
-    let answered = step(&mut backend, r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#).unwrap();
-    assert_eq!(answered["result"], json!({}));
+    // 10. ping: an empty result that is still complete and names the server.
+    let answered = step(&mut backend, request(json!(9), "ping", json!({}))).unwrap();
+    assert_eq!(answered["result"]["resultType"], "complete");
+    assert_eq!(
+        answered["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "whatsup"
+    );
 
-    // 11. a client mistake: an unknown method.
+    // 11. the retired handshake is refused, naming the revision it should use.
     let answered = step(
         &mut backend,
-        r#"{"jsonrpc":"2.0","id":10,"method":"prompts/list"}"#,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25"},
+        }),
     )
     .unwrap();
-    assert_eq!(answered["error"]["code"], -32601);
-    assert_eq!(answered["id"], 10);
+    assert_eq!(answered["error"]["code"], -32022);
+    assert_eq!(answered["error"]["data"]["requested"], "2025-11-25");
 
-    // 12. a broken line: a parse error with a null id.
-    let answered = step(
+    // 12. a client mistake: an unknown method.
+    let answered = step(&mut backend, request(json!(11), "prompts/list", json!({}))).unwrap();
+    assert_eq!(answered["error"]["code"], -32601);
+    assert_eq!(answered["id"], 11);
+
+    // 13. a broken line: a parse error with a null id.
+    steps += 1;
+    let answered = answer(
         &mut backend,
-        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"",
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ping\"",
     )
     .unwrap();
     assert_eq!(answered["error"]["code"], -32700);
     assert_eq!(answered["id"], Value::Null);
 
     // Every exchange was one line, and the reads never triggered a write.
-    assert_eq!(steps, 12);
+    assert_eq!(steps, 13);
     assert_eq!(backend.sync_calls, 1);
     assert_eq!(backend.notify_calls, 1);
+}
+
+/// The two lines OpenCode 2.5.0 really sent to this server on 2026-12-12, verbatim.
+const DISCOVER_PROBE: &str = r#"{"jsonrpc":"2.0","id":"server-discover-probe-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"opencode","version":"2.5.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}},"roots":{},"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#;
+
+const TOOLS_LIST_PROBE: &str = r#"{"method":"tools/list","jsonrpc":"2.0","id":0,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"opencode","version":"2.5.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{},"url":{}},"roots":{},"extensions":{"io.modelcontextprotocol/events":{}}}}}}"#;
+
+#[test]
+fn the_opencode_transcript_is_answered_as_it_sends_it() {
+    let mut backend = fake();
+    backend.status_value = json!({"accounts": [{"name": "me@example.com"}], "events": 1});
+
+    let answered = answer(&mut backend, DISCOVER_PROBE).expect("server/discover is answered");
+    assert_eq!(answered["id"], "server-discover-probe-1");
+    let result = &answered["result"];
+    assert_eq!(result["supportedVersions"], json!([PROTOCOL_VERSION]));
+    assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(result["instructions"], INSTRUCTIONS);
+    assert_eq!(result["ttlMs"], json!(3_600_000));
+    assert_eq!(result["cacheScope"], "private");
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({
+            "name": "whatsup",
+            "title": "whatsup",
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    );
+
+    let answered = answer(&mut backend, TOOLS_LIST_PROBE).expect("tools/list is answered");
+    assert_eq!(answered["id"], 0);
+    let result = &answered["result"];
+    assert_eq!(result["tools"].as_array().unwrap().len(), tools().len());
+    assert_eq!(result["ttlMs"], json!(300_000));
+    assert!(
+        result["ttlMs"].is_number(),
+        "OpenCode needs a numeric ttlMs"
+    );
+    assert_eq!(result["cacheScope"], "private");
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "whatsup"
+    );
+
+    // The call OpenCode makes next, with the same meta block.
+    let answered = send(
+        &mut backend,
+        request(
+            json!(1),
+            "tools/call",
+            json!({"name": "status", "arguments": {}}),
+        ),
+    )
+    .expect("tools/call is answered");
+    assert_eq!(answered["result"]["isError"], false);
+    assert_eq!(
+        answered["result"]["structuredContent"]["accounts"][0]["name"],
+        "me@example.com"
+    );
+    assert_eq!(answered["result"]["resultType"], "complete");
 }
