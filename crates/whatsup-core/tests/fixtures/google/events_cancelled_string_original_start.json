@@ -1,0 +1,35 @@
+{
+  "kind": "calendar#events",
+  "etag": "\"p3284j1k9d0m2p\"",
+  "summary": "me@example.com",
+  "timeZone": "America/Chicago",
+  "accessRole": "owner",
+  "items": [
+    {
+      "kind": "calendar#event",
+      "etag": "\"3540418052340004\"",
+      "id": "6r8j2v1q3h9m4k5n7p0s2t4u6v_20270105T200000Z",
+      "status": "cancelled",
+      "recurringEventId": "6r8j2v1q3h9m4k5n7p0s2t4u6v",
+      "originalStartTime": "2027-01-05T14:00:00-06:00",
+      "summary": "Weekly sync",
+      "start": {"dateTime":"2027-01-05T14:00:00-06:00","timeZone":"America/Chicago"},
+      "end":   {"dateTime":"2027-01-05T15:00:00-06:00","timeZone":"America/Chicago"},
+      "transparency": "opaque"
+    },
+    {
+      "kind": "calendar#event",
+      "etag": "\"3540418052340005\"",
+      "id": "deletedrow1",
+      "status": "cancelled"
+    },
+    {
+      "kind": "calendar#event",
+      "id": "brokenstart",
+      "status": "confirmed",
+      "summary": "Broken",
+      "start": {"date":"2026-13-40"},
+      "end":   {"date":"2026-12-25"}
+    }
+  ]
+}

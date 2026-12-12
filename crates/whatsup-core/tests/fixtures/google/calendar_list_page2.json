@@ -1,0 +1,15 @@
+{
+  "kind": "calendar#calendarList",
+  "etag": "\"p3284j1k9d0m3p\"",
+  "items": [
+    {"kind":"calendar#calendarListEntry","id":"en.usa#holiday@group.v.calendar.google.com",
+     "summary":"Holidays in the United States","timeZone":"UTC","selected":true,"accessRole":"reader"},
+    {"kind":"calendar#calendarListEntry","id":"team@group.calendar.google.com",
+     "summary":"Team","summaryOverride":"Team (read only)","timeZone":"Europe/Berlin",
+     "hidden":true,"accessRole":"reader","deleted":false},
+    {"kind":"calendar#calendarListEntry","id":"gone@group.calendar.google.com",
+     "summary":"Gone","deleted":true},
+    {"kind":"calendar#calendarListEntry","id":"quiet@group.calendar.google.com",
+     "accessRole":"reader"}
+  ]
+}

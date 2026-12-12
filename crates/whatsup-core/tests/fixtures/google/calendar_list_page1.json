@@ -1,0 +1,12 @@
+{
+  "kind": "calendar#calendarList",
+  "etag": "\"p3284j1k9d0m2n\"",
+  "nextPageToken": "CiAKGjBpNDd2Nmp2Zml2cXRwYjBpOXA",
+  "items": [
+    {"kind":"calendar#calendarListEntry","etag":"\"p3284j1k9d0m2n\"","id":"me@example.com",
+     "summary":"me@example.com","timeZone":"America/Chicago","colorId":"14",
+     "backgroundColor":"#9fe1e7","foregroundColor":"#000000","selected":true,
+     "accessRole":"owner","primary":true,
+     "defaultReminders":[{"method":"popup","minutes":10}]}
+  ]
+}

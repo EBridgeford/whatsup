@@ -1,0 +1,35 @@
+{
+  "kind": "calendar#events",
+  "etag": "\"p3284j1k9d0m2n\"",
+  "summary": "me@example.com",
+  "updated": "2026-12-12T08:00:00.000Z",
+  "timeZone": "America/Chicago",
+  "accessRole": "owner",
+  "defaultReminders": [{"method":"popup","minutes":10}],
+  "nextPageToken": "CiAKGjBpNDd2Nmp2Zml2cXRwYjBpOXA",
+  "items": [
+    {
+      "kind": "calendar#event",
+      "etag": "\"3540418052340000\"",
+      "id": "6r8j2v1q3h9m4k5n7p0s2t4u6v",
+      "status": "confirmed",
+      "htmlLink": "https://www.google.com/calendar/event?eid=ZXhhbXBsZQ",
+      "created": "2026-11-02T15:04:05.000Z",
+      "updated": "2026-12-01T09:30:00.123Z",
+      "summary": "1:1 with Sam",
+      "location": "Zoom",
+      "creator": {"email":"me@example.com","self":true},
+      "organizer": {"email":"me@example.com","displayName":"Me","self":true},
+      "start": {"dateTime":"2026-12-15T14:00:00-06:00","timeZone":"America/Chicago"},
+      "end":   {"dateTime":"2026-12-15T14:30:00-06:00","timeZone":"America/Chicago"},
+      "iCalUID": "6r8j2v1q3h9m4k5n7p0s2t4u6v@google.com",
+      "sequence": 0,
+      "attendees": [
+        {"email":"me@example.com","displayName":"Me","organizer":true,"self":true,"responseStatus":"accepted"},
+        {"email":"sam@example.org","displayName":"Sam","responseStatus":"needsAction"}
+      ],
+      "transparency": "opaque",
+      "eventType": "default"
+    }
+  ]
+}
