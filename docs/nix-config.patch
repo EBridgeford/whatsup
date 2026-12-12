@@ -1,0 +1,58 @@
+diff --git a/flake.nix b/flake.nix
+index 3546521..858a650 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -4,6 +4,10 @@
+   # Every *.nix under ./modules is a flake-parts module (paths containing "/_" are skipped).
+   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+   inputs.nixpkgs-master.url = "github:NixOS/nixpkgs/master"; # OpenCode only
++  # whatsup (calendar MCP server): built from the local checkout, which has no remote. Update with
++  # `nix flake update whatsup` after committing there.
++  inputs.whatsup.url = "git+file:///home/eric/projects/whatsup";
++  inputs.whatsup.inputs.nixpkgs.follows = "nixpkgs";
+   inputs.flake-parts.url = "github:hercules-ci/flake-parts";
+   inputs.flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
+   inputs.import-tree.url = "github:denful/import-tree";
+diff --git a/modules/home.nix b/modules/home.nix
+index 849fa66..0854b52 100644
+--- a/modules/home.nix
++++ b/modules/home.nix
+@@ -103,6 +103,8 @@ in
+         meta.mainProgram = "inboxctl";
+         meta.platforms = [ "x86_64-linux" ];
+       };
++      # whatsup + whatsupctl: calendar events over MCP. Linux only: the input is a path on this machine.
++      whatsup = inputs.whatsup.packages.${pkgs.stdenv.hostPlatform.system}.default;
+     in
+     {
+       programs.bash.enable = true;
+@@ -265,6 +267,7 @@ in
+         ++ lib.optionals stdenv.hostPlatform.isLinux [
+           gcc
+           crypt # inboxctl: add accounts (always --read-only), `service status`, `agents`
++          whatsup # whatsup (accounts, sync, mcp) and whatsupctl (read-only queries)
+         ]
+         # orch-build takes its lanes with `flock`; util-linux has it on NixOS, macOS doesn't
+         ++ lib.optionals stdenv.hostPlatform.isDarwin [ flock ];
+@@ -332,6 +335,21 @@ in
+               };
+             }
+             cryptMcp
++            (lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
++              # "opencode" is the client name `whatsup agents allow` grants event creation to; it is
++              # off until a person runs that in a terminal.
++              mcp.servers.whatsup = {
++                type = "local";
++                command = [
++                  (lib.getExe whatsup)
++                  "mcp"
++                  "--client"
++                  "opencode"
++                ];
++                cwd = config.home.homeDirectory;
++                pool = true;
++              };
++            })
+           ]
+         );
+ 

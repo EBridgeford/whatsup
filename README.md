@@ -6,19 +6,23 @@ It takes events in from upstream calendars, stores them durably in a local SQLit
 database, and exposes them to agents and other systems: over the Model Context Protocol
 (`whatsup mcp`) and through a read-only command line (`whatsupctl`).
 
-whatsup only ever reads from upstream. It does not create, change or delete calendar
-events, and it does not send notifications or run schedules: consumers build those on top
-of the tools below.
+whatsup reads from upstream, and writes exactly one thing: it can create an event, and
+only where a person has allowed it twice over (the account is writable, and the asking
+client has been granted the write tier). It never changes or deletes an event, and its
+cache changes only through sync. It does not send notifications or run schedules:
+consumers build those on top of the tools below.
 
+Installing, registering with OpenCode, updating and removing are in
+[docs/operations.md](docs/operations.md).
 ## Layout
 
     crates/whatsup-core    pure functional core: parsing, sync reconciliation, change feed,
                            start paging, MCP dispatch. No I/O, no clock, no time zone database.
-    crates/whatsup-store   SQLite store (events, calendars, accounts, sync state, change feed)
-    apps/whatsup           the shell: accounts, sign-in, network, sync, MCP over stdio
+    crates/whatsup-store   SQLite cache (events, calendars, sync state, change feed) and the accounts file
+    apps/whatsup           the shell: accounts, sign-in, network, sync, grants, MCP over stdio
     apps/whatsupctl        read-only query CLI: no network crate, read-only database handle
 
-The upstream protocols are sans-IO state machines (`GoogleSync`, `CaldavSync`): they emit
+The upstream protocols are sans-IO state machines (`GoogleSync`, `CaldavSync`, `GoogleCreate`, `CaldavCreate`): they emit
 HTTP requests and consume responses, and the shell performs the I/O. Property tests use
 [tear](https://github.com/anomalyco/tear) (`crates/*/tests/props_*.rs`).
 
@@ -41,19 +45,24 @@ There are two account kinds, named after the backend type.
    create an OAuth client of type **Desktop app**. Download its JSON.
 2. Run:
 
-       whatsup account add google NAME --client-file client_secret.json
+       whatsup account add google NAME --client-file client_secret.json [--access read-only|modify]
 
-   It prints a URL. Open it in a browser on this machine and approve read-only calendar
-   access (`calendar.readonly`). The browser is redirected to a loopback address that
-   whatsup listens on for up to five minutes.
+   It prints a URL. Open it in a browser on this machine and approve the access it asks
+   for. The browser is redirected to a loopback address that whatsup listens on for up
+   to five minutes.
 
+The scope asked for follows the account's access right. A read-only account (the default)
+asks for `calendar.readonly`. A writable one (`--access modify`) asks for
+`calendar.calendarlist.readonly` and `calendar.events`: listing calendars, and reading and
+writing events on every calendar the account can write to, shared ones included. If
+Google grants less than was asked, nothing is stored.
 If the OAuth consent screen is left in "Testing", Google expires the refresh token after
 seven days and `whatsup sync` will say to sign in again. Publishing the consent screen
 (Google lists personal use as an exception to verification) avoids that.
 
 ### `caldav` (any CalDAV server)
 
-    printf '%s\n' "$PASSWORD" | whatsup account add caldav NAME --url URL --user USER
+    printf '%s\n' "$PASSWORD" | whatsup account add caldav NAME --url URL --user USER [--access read-only|modify]
 
 `--url` is the server's CalDAV root and is required. The password is read from stdin.
 For example, Fastmail's CalDAV root is `https://caldav.fastmail.com/`, the user is the
@@ -64,15 +73,27 @@ whatsup asks the server to expand recurring events (`<C:expand>` in a `calendar-
 REPORT). A recurring event that the server returns unexpanded is stored as its first
 instance only, with a warning.
 
+### Access rights
+
+Every account is read-only unless it was added with `--access modify`. Only a writable
+account can have events created in it; a create on a read-only account is refused before
+any request is sent. To change an account's right, add it again under the same name with
+the other `--access`: that replaces it (for Google it costs one consent, by design, since
+the scope changes).
+
 ### Managing accounts
 
     whatsup account list
     whatsup account remove NAME
 
-Secrets (the Google client and refresh token, the CalDAV password) are stored in
-`<profile>/secrets/NAME.json`, mode 0600, in a directory of mode 0700. They are never
-printed and never returned by a tool.
+Account definitions (name, kind, URL, user, access right, and a reference to the secret)
+are in `<profile>/accounts.json`, mode 0600. It holds no secret values, and it is not in
+the database: recreating the database loses no account.
 
+Secrets (the Google client and refresh token, the CalDAV password) are 0600 files in
+`<profile>/secrets`, a directory of mode 0700. Each account names its secret by the
+reference in its definition (`file:NAME.json`). Secrets and references are never printed
+and never returned by a tool.
 ## Syncing
 
     whatsup sync [--days N] [--account NAME]
@@ -86,28 +107,64 @@ The profile directory defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/whatsup`
 
 ## MCP server
 
-    whatsup [--profile PATH] mcp
+    whatsup [--profile PATH] mcp [--client CLIENT]
 
 Speaks MCP revision `2026-07-28` (the stateless one) over stdio, one JSON message per
-line, and refuses any other revision. Register it with OpenCode:
-
-    opencode mcp add whatsup --global -- /path/to/whatsup mcp
-
+line, and refuses any other revision. Registering it with OpenCode is in
+[docs/operations.md](docs/operations.md).
 Tools:
 
 | Tool | Purpose |
 | --- | --- |
 | `status` | accounts, counts, last sync per account, the feed id |
-| `list_accounts` | accounts with their kind (`google` or `caldav`); never secrets |
+| `list_accounts` | accounts with their kind (`google` or `caldav`) and access right; never secrets |
 | `list_calendars` | calendars per account |
 | `list_events` | events overlapping a time window; filters: `query`, `account`, `calendar`, `include_cancelled`, `limit` |
 | `upcoming` | events by start time, pageable: pass `next_after` back as `after` |
 | `get_event` | one event in full by `account`, `calendar`, `id` |
 | `list_changes` | the durable change feed; the client keeps the cursor |
 | `sync` | refresh the cache from upstream (optionally one `account`) |
+| `create_event` | create one event upstream; off until a person allows it (below) |
 
 Every event carries `account`, `calendar`, `id` and `start`, which together identify it.
+`list_accounts` shows each account's right as `rights.remote_writes`.
 
+### Creating events
+
+`create_event{account, calendar, title, start, end, location?, description?}` creates one
+event in one calendar of one account. `calendar` is an id from `list_calendars`, and may
+be a shared calendar the account can write to. `start` and `end` are either both RFC 3339
+instants (a timed event) or both `YYYY-MM-DD` dates (an all-day event; `end` is the
+exclusive end date). There are no attendees, no recurrence, no update and no delete.
+
+Two things must both hold, and both are decided by a person:
+
+- **The account is writable** (`--access modify`, above).
+- **The client holds the write tier.** Tools are in two tiers: the eight tools above
+  `create_event` are in the read tier, which is always open; `create_event`, and any tool
+  not explicitly placed in the read tier, is in the write tier, which is off. A server
+  acts for the client named by its launch command (`mcp --client NAME`, never by what the
+  client says about itself), and a person grants that client the tier at a terminal:
+
+      whatsup agents allow NAME      # asks you to type NAME; refuses without a terminal
+      whatsup agents revoke NAME
+      whatsup agents list
+
+  Grants are in `<profile>/agent-clients.json` and are read on every call, so they take
+  effect without a restart. A server started without `--client` can never create events.
+
+What happens on a call, in order: the tier is checked, then the arguments, then that the
+account exists and is writable, then that the calendar is one the cache knows for that
+account. Only then is one request sent (Google: `events.insert` with `sendUpdates=none`;
+CalDAV: `PUT` of a new `.ics` with `If-None-Match: *`). whatsup never writes its cache
+directly and keeps no outbox: after the create it syncs that account, and the event is
+visible to `list_events` and `get_event` once the synced window (30 days ahead) covers
+it. A failed create is an error to the caller; nothing is queued or retried.
+
+The event's id is derived from the calendar, title, start and end, so asking again with
+the same four creates nothing and answers `status: "exists"`. Events whatsup created are
+marked upstream (Google: `extendedProperties.private.whatsup`; CalDAV: an
+`X-WHATSUP-CREATED` property), not in a local table.
 ### The change feed
 
 `list_changes` returns rows in sequence order, each with `seq`, `cursor`, `at`, `type`,
@@ -133,8 +190,8 @@ Every event carries `account`, `calendar`, `id` and `start`, which together iden
 
 ## whatsupctl
 
-Read-only access to the same store for scripts and agents. It links no network code and
-opens the database read-only.
+Read-only access to the same profile for scripts and agents. It links no network code,
+opens the database read-only, and reads the accounts file without ever writing it.
 
     whatsupctl upcoming [--after T] [--hours N] [--limit N]
     whatsupctl list [--from T] [--to T] [--account A] [--calendar C]
@@ -149,9 +206,19 @@ Every command takes `--json`. Text output is tab separated.
 
 Everything is tested against fixtures and fake servers: synthetic Google Calendar JSON,
 and CalDAV responses shaped like those of a Cyrus server. Nothing has been run against a
-live Google account or a live CalDAV server (Fastmail or any other).
+live Google account or a live CalDAV server (Fastmail or any other). That includes event
+creation on both backend types. In particular, not verified against the real services:
+
+- that the two scopes a writable Google account asks for are enough to list calendars,
+  read events and insert into a shared calendar (the first two are stated by Google's
+  reference pages; the last is inferred from the scope's description);
+- what Google answers when the id of a new event equals that of an event that was
+  deleted (if it is 409, whatsup reports `exists` for an event that is gone);
+- CalDAV creation against any real server. It will stay fixture-tested until a writable
+  CalDAV account is available to test with.
 
 ## Project rule
 
 There is no backwards compatibility at this stage (see `AGENTS.md`). A database written by
-another build is deleted and recreated on the next `whatsup sync`.
+another build is deleted and recreated on the next `whatsup sync`; accounts, secrets and
+grants are outside it and are kept.
