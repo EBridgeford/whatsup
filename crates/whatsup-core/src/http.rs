@@ -22,6 +22,9 @@ pub struct HttpResponse {
 pub enum SourceError {
     #[error("sign-in is needed again: {0}")]
     Auth(String),
+    /// The server understood the request and refused it; the sentence is what to tell a person.
+    #[error("{0}")]
+    Refused(String),
     #[error("{url} answered {status}")]
     Http { status: u16, url: String },
     #[error("unreadable answer: {0}")]

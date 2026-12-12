@@ -11,8 +11,16 @@ use crate::http::{
 };
 use crate::time::{format_rfc3339_utc, parse_date, parse_rfc3339};
 
-/// The OAuth scope this client asks for: read-only access to calendars.
-pub const SCOPE: &str = "https://www.googleapis.com/auth/calendar.readonly";
+/// The OAuth scope for reading calendars, which every account needs.
+pub const SCOPE_READ: &str = "https://www.googleapis.com/auth/calendar.readonly";
+
+/// The OAuth scope for reading calendars and creating events in them.
+pub const SCOPE_WRITE: &str = "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events";
+
+/// The scope to ask for: [`SCOPE_WRITE`] when the account may be written to, else [`SCOPE_READ`].
+pub fn scope(writable: bool) -> &'static str {
+    if writable { SCOPE_WRITE } else { SCOPE_READ }
+}
 
 /// The three Google URLs a sync talks to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +46,18 @@ pub struct Token {
     pub access_token: String,
     pub expires_in: i64,
     pub refresh_token: Option<String>,
+    /// The scopes the answer says were granted, when the endpoint names them.
+    pub scope: Option<String>,
+}
+
+/// Whether `token_scope` covers every space-separated scope in `wanted`.
+///
+/// An empty `wanted` is trivially covered; a token answer that names no scope covers nothing.
+pub fn granted(token_scope: &str, wanted: &str) -> bool {
+    let available: Vec<&str> = token_scope.split_whitespace().collect();
+    wanted
+        .split_whitespace()
+        .all(|scope| available.contains(&scope))
 }
 
 /// Reads Google's downloaded client JSON; only the `installed` kind is usable here.
@@ -65,19 +85,20 @@ pub fn parse_client_file(json: &str) -> Result<(String, String), SourceError> {
     Ok((field("client_id")?, field("client_secret")?))
 }
 
-/// The consent-page URL a browser is sent to.
+/// The consent-page URL a browser is sent to, asking for `scope`.
 pub fn authorize_url(
     ep: &GoogleEndpoints,
     client_id: &str,
     redirect_uri: &str,
     state: &str,
     code_challenge: &str,
+    scope: &str,
 ) -> String {
     let params = [
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
-        ("scope", SCOPE),
+        ("scope", scope),
         ("access_type", "offline"),
         ("prompt", "consent"),
         ("state", state),
@@ -261,10 +282,15 @@ pub fn parse_token_response(resp: &HttpResponse) -> Result<Token, SourceError> {
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .map(str::to_owned);
+    let scope = value
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(Token {
         access_token: access_token.to_owned(),
         expires_in: expires_in(value.get("expires_in")),
         refresh_token,
+        scope,
     })
 }
 
@@ -431,6 +457,19 @@ pub fn parse_events(
         }
     }
     Ok((events, next_page_token(&map)))
+}
+
+/// Parses one event resource, as `events.insert` answers it, through the item parser above.
+///
+/// `Ok(None)` means the body was a JSON object but not a usable event (no id, or no parsable
+/// start); a body that is not a JSON object is [`SourceError::Malformed`].
+pub fn parse_event(
+    account: &str,
+    calendar: &str,
+    body: &[u8],
+) -> Result<Option<Event>, SourceError> {
+    let map = json_object(body)?;
+    Ok(parse_item(account, calendar, &Value::Object(map)))
 }
 
 /// What the next incoming response answers.
@@ -707,6 +746,7 @@ mod tests {
             "http://127.0.0.1:8123/",
             "state value",
             "challenge",
+            SCOPE_READ,
         );
         let expected = "https://accounts.google.com/o/oauth2/v2/auth\
              ?client_id=id.apps.googleusercontent.com\
@@ -719,6 +759,22 @@ mod tests {
              &code_challenge=challenge\
              &code_challenge_method=S256";
         assert_eq!(url, expected);
+    }
+
+    #[test]
+    fn scopes_cover_reading_always_and_writing_only_when_asked() {
+        assert_eq!(scope(false), SCOPE_READ);
+        assert_eq!(scope(true), SCOPE_WRITE);
+        assert_ne!(SCOPE_READ, SCOPE_WRITE);
+        assert!(granted(SCOPE_WRITE, SCOPE_READ));
+        assert!(granted(SCOPE_WRITE, SCOPE_WRITE));
+        assert!(!granted(SCOPE_READ, SCOPE_WRITE));
+        assert!(granted("", ""));
+        assert!(!granted("", SCOPE_READ));
+        assert!(granted(
+            " openid https://www.googleapis.com/auth/calendar.readonly  https://www.googleapis.com/auth/calendar.events ",
+            SCOPE_WRITE
+        ));
     }
 
     #[test]
@@ -795,6 +851,7 @@ mod tests {
                 access_token: "at".to_owned(),
                 expires_in: 3599,
                 refresh_token: Some("rt".to_owned()),
+                scope: None,
             })
         );
         let digits = response(200, r#"{"access_token":"at","expires_in":"1200"}"#);
@@ -804,6 +861,23 @@ mod tests {
                 access_token: "at".to_owned(),
                 expires_in: 1200,
                 refresh_token: None,
+                scope: None,
+            })
+        );
+        let scoped = response(
+            200,
+            r#"{"access_token":"at","scope":"https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events"}"#,
+        );
+        assert_eq!(
+            parse_token_response(&scoped),
+            Ok(Token {
+                access_token: "at".to_owned(),
+                expires_in: 0,
+                refresh_token: None,
+                scope: Some(
+                    "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events"
+                        .to_owned()
+                ),
             })
         );
         let dead = response(
