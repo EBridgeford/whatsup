@@ -1,5 +1,6 @@
 //! The one HTTP sender: ureq without redirects, proxies or a status-code policy.
 
+use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -34,9 +35,56 @@ fn agent() -> &'static ureq::Agent {
     &AGENT
 }
 
-/// Performs one request. Any transport problem is [\`SourceError::Transport\`]; an
+/// The sentence refusing `url`, or [`None`] when it may be sent to.
+///
+/// This is the one rule every outgoing URL follows, wherever it came from: a flag a person
+/// typed, the accounts file, or a URL a server handed back. A URL that carries a user name
+/// or password is refused because whatsup signs in with the account's own secret, and the
+/// value would otherwise sit in the accounts file and be printed. Plain http is refused for
+/// any host but this machine because everything it carries, secret included, would travel
+/// in clear text.
+pub fn url_refusal(url: &str) -> Option<String> {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return Some("a URL must be an absolute http or https URL naming a host".to_owned());
+    };
+    let scheme = uri.scheme_str();
+    let host = uri.host().unwrap_or_default();
+    if !matches!(scheme, Some("http" | "https")) || host.is_empty() {
+        return Some("a URL must start with http:// or https:// and name a host".to_owned());
+    }
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Some(
+            "a URL must not carry a user name or password; whatsup sends the account's \
+             sign-in itself"
+                .to_owned(),
+        );
+    }
+    if scheme == Some("http") && !is_this_machine(host) {
+        return Some(format!(
+            "plain http is only accepted for this machine; use https for {host}"
+        ));
+    }
+    None
+}
+
+/// Whether `host` addresses this machine: `localhost`, 127.0.0.0/8 or `[::1]`.
+fn is_this_machine(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
+        return true;
+    }
+    host.parse::<Ipv4Addr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+/// Performs one request. Any transport problem is [`SourceError::Transport`]; an
 /// HTTP status outside 2xx is returned as an ordinary response.
 pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
+    if let Some(refusal) = url_refusal(&request.url) {
+        return Err(SourceError::Transport(refusal));
+    }
     let uri = request.url.parse::<ureq::http::Uri>().map_err(|error| {
         SourceError::Transport(format!("not a usable URL {:?}: {error}", request.url))
     })?;
@@ -77,4 +125,71 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::url_refusal;
+
+    #[test]
+    fn https_and_this_machines_plain_http_are_accepted() {
+        for good in [
+            "https://dav.example.com/x",
+            "HTTPS://Example.com",
+            "http://127.0.0.1:9/dav",
+            "http://127.8.9.1/",
+            "http://localhost:8080/base",
+            "http://[::1]:1/",
+        ] {
+            assert_eq!(url_refusal(good), None, "{good} should be accepted");
+        }
+    }
+
+    #[test]
+    fn a_remote_plain_http_url_is_refused_and_names_the_host() {
+        for bad in [
+            "http://example.com/",
+            "http://127.0.0.1.example.com/",
+            "http://localhost.example.com/",
+        ] {
+            let sentence = url_refusal(bad).expect(bad);
+            assert!(
+                sentence.contains("plain http is only accepted for this machine"),
+                "{bad}: {sentence}"
+            );
+            assert!(sentence.contains("https"), "{bad}: {sentence}");
+        }
+        assert!(
+            url_refusal("http://example.com/")
+                .unwrap()
+                .contains("example.com")
+        );
+    }
+
+    #[test]
+    fn a_url_with_a_user_name_or_password_is_refused_without_repeating_it() {
+        for bad in [
+            "https://bob:secretpw@example.com/",
+            "https://bob@example.com/",
+            "http://bob:secretpw@127.0.0.1/",
+        ] {
+            let sentence = url_refusal(bad).expect(bad);
+            assert!(
+                sentence.contains("must not carry a user name or password"),
+                "{bad}: {sentence}"
+            );
+            assert!(!sentence.contains("secretpw"), "{bad}: {sentence}");
+            assert!(!sentence.contains("bob"), "{bad}: {sentence}");
+        }
+    }
+
+    #[test]
+    fn anything_that_is_not_an_http_url_is_refused() {
+        for bad in ["ftp://example.com/", "example.com", ""] {
+            let sentence = url_refusal(bad).expect(bad);
+            assert!(sentence.contains("http"), "{bad}: {sentence}");
+        }
+    }
 }
