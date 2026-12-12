@@ -119,13 +119,6 @@ impl Window {
     }
 }
 
-/// Dedup identity: the same event at the same start is warned about once.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct NotifiedKey {
-    pub key: EventKey,
-    pub start: i64,
-}
-
 /// Everything one protocol run produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fetched {
