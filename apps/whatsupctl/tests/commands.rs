@@ -117,6 +117,39 @@ fn search_json_is_one_document() {
 }
 
 #[test]
+fn list_text_drops_c1_controls_and_bidi_overrides() {
+    let temp = Temp::new("list-hostile-unicode");
+    common::add_account(&temp.profile(), &common::account(ME));
+    let mut store = whatsup_store::Store::open(&temp.profile()).unwrap();
+    // U+009B is the 8-bit CSI and U+202E a right-to-left override: a title carrying
+    // them must not reach the terminal, but the rest of it must.
+    let poisoned = common::titled(
+        ME,
+        "primary",
+        "x1",
+        common::at("2026-12-15T20:00:00Z"),
+        common::at("2026-12-15T21:00:00Z"),
+        "a\u{9b}31mb\u{202e}c",
+    );
+    common::sync(
+        &mut store,
+        ME,
+        &[common::calendar("primary", "Primary")],
+        vec![poisoned],
+        common::state(ME, common::at("2026-12-15T19:00:00Z"), true, "ok", 1),
+    );
+    drop(store);
+    let result = query(&temp, &["list"]);
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    assert!(!result.stdout.contains('\u{9b}'), "{}", result.stdout);
+    assert!(!result.stdout.contains('\u{202e}'), "{}", result.stdout);
+    assert_eq!(
+        result.stdout,
+        "2026-12-15 20:00\t2026-12-15 21:00\ta31mbc\t\tme@example.com\tprimary\tx1\n"
+    );
+}
+
+#[test]
 fn show_text_prints_key_value_lines_with_the_description() {
     let temp = seeded("show-text");
     expect(

@@ -540,18 +540,30 @@ fn default_profile(xdg_data_home: Option<OsString>, home: Option<OsString>) -> O
     )
 }
 
-/// Text safe for a terminal: every ASCII control character except the tab column
-/// separator is dropped. `render::event_line` already flattens tabs and newlines in
-/// the fields; this also removes escapes and the rest.
+/// Text safe for a terminal: every control character (C0, DEL and C1) and every
+/// bidirectional format character is dropped, except the tab column separator.
+/// `render::event_line` already flattens tabs and newlines in the fields; this also
+/// removes escapes and the rest.
 fn safe_line(line: &str) -> String {
     line.chars()
-        .filter(|c| *c == '\t' || !c.is_ascii_control())
+        .filter(|c| *c == '\t' || !(c.is_control() || is_directional_format(*c)))
         .collect()
 }
 
 /// Text safe for a terminal with no separators to protect.
 fn plain(text: &str) -> String {
-    text.chars().filter(|c| !c.is_ascii_control()).collect()
+    text.chars()
+        .filter(|c| !(c.is_control() || is_directional_format(*c)))
+        .collect()
+}
+
+/// Whether `c` is a Unicode bidirectional or line/paragraph format character
+/// that can reorder what a terminal shows, from an event written by someone else.
+fn is_directional_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 #[cfg(test)]
@@ -593,6 +605,30 @@ mod tests {
     fn control_characters_are_stripped() {
         assert_eq!(plain("a\tb\nc\u{1b}[31m"), "abc[31m");
         assert_eq!(safe_line("a\tb\nc\u{1b}[31m"), "a\tbc[31m");
+    }
+
+    #[test]
+    fn c1_controls_and_bidi_overrides_are_stripped() {
+        // U+009B is the 8-bit CSI, which a terminal reads as the start of an escape;
+        // U+202E and U+2066 reorder the line that follows.
+        assert_eq!(plain("a\u{9b}31mb"), "a31mb");
+        assert_eq!(safe_line("a\u{9b}31mb"), "a31mb");
+        assert_eq!(plain("a\u{202e}b"), "ab");
+        assert_eq!(safe_line("a\u{202e}b"), "ab");
+        assert_eq!(plain("a\u{2066}b"), "ab");
+        assert_eq!(safe_line("a\u{2066}b"), "ab");
+    }
+
+    #[test]
+    fn safe_line_keeps_the_tab_separator_and_plain_drops_it() {
+        assert_eq!(safe_line("a\tb"), "a\tb");
+        assert_eq!(plain("a\tb"), "ab");
+    }
+
+    #[test]
+    fn ordinary_text_is_unchanged() {
+        assert_eq!(plain("Café ✨ 日本"), "Café ✨ 日本");
+        assert_eq!(safe_line("Café ✨ 日本"), "Café ✨ 日本");
     }
 
     #[test]
