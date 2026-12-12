@@ -1,8 +1,9 @@
-//! Rendering events for JSON consumers and for one-line text output.
+//! Rendering events and feed changes for JSON consumers and for one-line text output.
 
 use serde_json::{Value, json};
 
 use crate::event::Event;
+use crate::feed::{Cursor, FeedRow};
 use crate::time::{self, Offsets};
 
 /// The local start and end of `e`: `"YYYY-MM-DD HH:MM"` for timed events and the
@@ -54,6 +55,52 @@ pub fn event_json(e: &Event, offsets: &dyn Offsets, with_description: bool) -> V
     });
     if with_description && let Value::Object(object) = &mut value {
         object.insert("description".to_owned(), Value::from(e.description.clone()));
+    }
+    value
+}
+
+/// The `start` form used by [`event_json`]: an RFC 3339 UTC instant, or `YYYY-MM-DD` for an
+/// all-day event.
+fn start_text(e: &Event) -> String {
+    if e.all_day {
+        time::format_date(e.start)
+    } else {
+        time::format_rfc3339_utc(e.start)
+    }
+}
+
+/// One feed row as the `list_changes` tool presents it.
+///
+/// Keys: seq, cursor (the row's own position, so a client can store it), at (RFC 3339 UTC),
+/// type, account and, when the change carries an event, calendar, id, start and event (the
+/// event with its description). `message` is present when the change has a sentence with it,
+/// i.e. the error of a failing sync.
+pub fn change_json(row: &FeedRow, feed: &str, offsets: &dyn Offsets) -> Value {
+    let change = &row.change;
+    let cursor = Cursor {
+        feed: feed.to_owned(),
+        seq: row.seq,
+    };
+    let mut value = json!({
+        "seq": row.seq,
+        "cursor": cursor.encode(),
+        "at": time::format_rfc3339_utc(row.at),
+        "type": change.kind.as_str(),
+        "account": change.account,
+    });
+    if let Value::Object(object) = &mut value {
+        if let Some(event) = &change.event {
+            object.insert(
+                "calendar".to_owned(),
+                Value::from(event.key.calendar.clone()),
+            );
+            object.insert("id".to_owned(), Value::from(event.key.id.clone()));
+            object.insert("start".to_owned(), Value::from(start_text(event)));
+            object.insert("event".to_owned(), event_json(event, offsets, true));
+        }
+        if !change.message.is_empty() {
+            object.insert("message".to_owned(), Value::from(change.message.clone()));
+        }
     }
     value
 }

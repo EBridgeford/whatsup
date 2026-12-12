@@ -406,6 +406,7 @@ fn google_sync_visits_every_calendar_page_and_event_page_in_order() {
             outcome,
             Ok(Fetched {
                 calendars: expected_calendars,
+                incomplete: Vec::new(),
                 events: expected_events,
                 warnings: Vec::new(),
             })

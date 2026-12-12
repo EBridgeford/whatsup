@@ -129,7 +129,12 @@ pub struct NotifiedKey {
 /// Everything one protocol run produced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fetched {
+    /// Every calendar the server listed, whether or not its events could be fetched.
     pub calendars: Vec<Calendar>,
+    /// Ids of listed calendars whose event fetch was partial or failed (a 403/404 on the
+    /// calendar's events, or a CalDAV propstat such as Cyrus's 422 "too many instances").
+    /// Nothing is ever deleted from an incomplete calendar.
+    pub incomplete: Vec<String>,
     pub events: Vec<Event>,
     pub warnings: Vec<String>,
 }

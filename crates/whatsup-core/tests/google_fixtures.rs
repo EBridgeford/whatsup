@@ -191,7 +191,8 @@ fn ok(body: &str) -> HttpResponse {
 }
 
 #[test]
-fn google_sync_walks_two_calendar_pages_and_two_event_pages_then_warns_about_404() {
+fn google_sync_walks_two_calendar_pages_and_two_event_pages_then_lists_its_404_calendar_as_incomplete()
+ {
     let second_calendar_page = serde_json::json!({
         "kind": "calendar#calendarList",
         "items": [
@@ -245,10 +246,17 @@ fn google_sync_walks_two_calendar_pages_and_two_event_pages_then_warns_about_404
     assert_eq!(
         fetched,
         Ok(Fetched {
-            calendars: vec![Calendar {
-                id: "me@example.com".to_owned(),
-                name: "me@example.com".to_owned(),
-            }],
+            calendars: vec![
+                Calendar {
+                    id: "me@example.com".to_owned(),
+                    name: "me@example.com".to_owned(),
+                },
+                Calendar {
+                    id: "b@example.com".to_owned(),
+                    name: "B".to_owned(),
+                },
+            ],
+            incomplete: vec!["b@example.com".to_owned()],
             events: vec![
                 timed_event("me@example.com"),
                 birthday_event("me@example.com"),

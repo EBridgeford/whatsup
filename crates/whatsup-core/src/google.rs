@@ -451,6 +451,7 @@ pub struct GoogleSync {
     list_token: Option<String>,
     calendars: Vec<Calendar>,
     fetched_calendars: Vec<Calendar>,
+    incomplete: Vec<String>,
     events: Vec<Event>,
     pending: Vec<Event>,
     warnings: Vec<String>,
@@ -470,6 +471,7 @@ impl GoogleSync {
             list_token: None,
             calendars: Vec::new(),
             fetched_calendars: Vec::new(),
+            incomplete: Vec::new(),
             events: Vec::new(),
             pending: Vec::new(),
             warnings: Vec::new(),
@@ -527,6 +529,7 @@ impl GoogleSync {
     fn finish(&mut self) -> Fetched {
         Fetched {
             calendars: std::mem::take(&mut self.fetched_calendars),
+            incomplete: std::mem::take(&mut self.incomplete),
             events: std::mem::take(&mut self.events),
             warnings: std::mem::take(&mut self.warnings),
         }
@@ -587,15 +590,21 @@ impl GoogleSync {
             return self.unauthorized();
         }
         if matches!(response.status, 403 | 404) {
-            let id = self
-                .calendars
-                .get(self.index)
+            // The calendar is still listed but its events could not be read: it is kept in
+            // `calendars` and reported as incomplete so nothing in it gets deleted.
+            let calendar = self.calendars.get(self.index).cloned();
+            let id = calendar
+                .as_ref()
                 .map(|calendar| calendar.id.as_str())
                 .unwrap_or("");
             self.warnings.push(format!(
                 "skipped calendar {id}: answered {}",
                 response.status
             ));
+            if let Some(calendar) = calendar {
+                self.fetched_calendars.push(calendar.clone());
+                self.incomplete.push(calendar.id);
+            }
             return self.next_calendar();
         }
         if !(200..300).contains(&response.status) {

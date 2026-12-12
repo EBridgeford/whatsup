@@ -1,5 +1,6 @@
 pub mod caldav;
 pub mod event;
+pub mod feed;
 pub mod google;
 pub mod http;
 pub mod ical;
@@ -8,3 +9,4 @@ pub mod remind;
 pub mod render;
 pub mod sync;
 pub mod time;
+pub mod upcoming;

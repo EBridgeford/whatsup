@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tear_pbt::prelude::*;
 use whatsup_core::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
+use whatsup_core::feed::{ChangeType, changes_for_plan, fold};
 use whatsup_core::sync::{SyncPlan, apply, reconcile};
 use whatsup_core::time::days_from_civil;
 
@@ -103,11 +104,12 @@ fn dedup(events: &[Event]) -> Vec<Event> {
 }
 
 /// A fetch for `account` over `calendars`, obeying the protocol contract: the right account,
-/// listed calendars, every event overlapping `window`. Each fetched event is either a raw
-/// synthetic event placed on one of those calendars and moved into the window, or — when
-/// `modes[i]` says so and the stored event at that position is compatible — an exact copy of a
-/// stored event, so an unchanged refresh really produces identical pairs. Duplicate keys stay
-/// duplicate so "last wins" is exercised.
+/// listed calendars, every event overlapping `window`, and `incomplete_flags[i]` saying whether
+/// the i-th listed calendar (in id order) is reported as incomplete. Each fetched event is
+/// either a raw synthetic event placed on one of those calendars and moved into the window, or
+/// — when `modes[i]` says so and the stored event at that position is compatible — an exact
+/// copy of a stored event, so an unchanged refresh really produces identical pairs. Duplicate
+/// keys stay duplicate so "last wins" is exercised.
 fn fetched_for(
     account: &str,
     calendars: &BTreeSet<String>,
@@ -115,6 +117,7 @@ fn fetched_for(
     raws: &[Event],
     modes: &[u8],
     window: Window,
+    incomplete_flags: &[bool],
 ) -> Fetched {
     let ids: Vec<String> = calendars.iter().cloned().collect();
     let length = window.end - window.start;
@@ -147,6 +150,12 @@ fn fetched_for(
         }
     }
     Fetched {
+        incomplete: ids
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| incomplete_flags.get(*index).copied().unwrap_or(false))
+            .map(|(_, id)| id.clone())
+            .collect(),
         calendars: ids
             .iter()
             .map(|id| Calendar {
@@ -160,8 +169,9 @@ fn fetched_for(
 }
 
 /// Stored events, the synced account, the calendars the fetch returned, the window's day
-/// offset and length in hours, the events the fetch returned, and per fetched event whether it
-/// should copy a stored event instead of a fresh synthetic one.
+/// offset and length in hours, the events the fetch returned, per fetched event whether it
+/// should copy a stored event instead of a fresh synthetic one, and per listed calendar (in id
+/// order) whether the fetch reports it as incomplete.
 type Scenario = (
     Vec<Event>,
     String,
@@ -170,6 +180,7 @@ type Scenario = (
     i64,
     Vec<Event>,
     Vec<u8>,
+    Vec<bool>,
 );
 
 /// The generator inputs every sync property starts from.
@@ -182,6 +193,7 @@ fn scenario() -> Gen<Scenario> {
         gens::i64_range(1..=240),
         gens::vec(event_gen(), 0..=8),
         gens::vec(gens::u8_range(0..=1), 0..=8),
+        gens::vec(gens::bool(), 0..=3),
     ))
 }
 
@@ -200,20 +212,29 @@ fn calendar_ids(calendars: &BTreeSet<String>) -> BTreeSet<&str> {
 fn reconcile_then_apply_converges_on_the_window_slice() {
     property(
         scenario(),
-        |_cx, (stored, account, calendars, day, hours, raws, modes)| {
+        |_cx, (stored, account, calendars, day, hours, raws, modes, flags)| {
             let window = window_for(day, hours);
-            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
             let after = apply(&stored, &reconcile(&stored, &fetched, &account, window));
 
-            let ids = calendar_ids(&calendars);
+            // An incomplete calendar keeps stored events the fetch did not return, so the window
+            // slice is only expected to equal the fetch in complete calendars.
+            let incomplete: BTreeSet<&str> =
+                fetched.incomplete.iter().map(String::as_str).collect();
+            let complete: BTreeSet<&str> = calendar_ids(&calendars)
+                .into_iter()
+                .filter(|id| !incomplete.contains(id))
+                .collect();
             let mut expected: BTreeMap<EventKey, Event> = BTreeMap::new();
             for event in &fetched.events {
-                expected.insert(event.key.clone(), event.clone());
+                if complete.contains(event.key.calendar.as_str()) {
+                    expected.insert(event.key.clone(), event.clone());
+                }
             }
             let mut actual: BTreeMap<EventKey, Event> = BTreeMap::new();
             for event in &after {
                 if event.key.account == account
-                    && ids.contains(event.key.calendar.as_str())
+                    && complete.contains(event.key.calendar.as_str())
                     && window.overlaps(event)
                 {
                     actual.insert(event.key.clone(), event.clone());
@@ -230,10 +251,10 @@ fn reconcile_then_apply_converges_on_the_window_slice() {
 fn reconcile_only_touches_the_synced_account_and_window() {
     property(
         scenario(),
-        |_cx, (raw_stored, account, calendars, day, hours, raws, modes)| {
+        |_cx, (raw_stored, account, calendars, day, hours, raws, modes, flags)| {
             let stored = dedup(&raw_stored);
             let window = window_for(day, hours);
-            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
             let after = apply(&stored, &reconcile(&stored, &fetched, &account, window));
             let ids = calendar_ids(&calendars);
 
@@ -275,9 +296,9 @@ fn reconcile_only_touches_the_synced_account_and_window() {
 fn no_event_survives_in_a_calendar_the_fetch_dropped() {
     property(
         scenario(),
-        |_cx, (stored, account, calendars, day, hours, raws, modes)| {
+        |_cx, (stored, account, calendars, day, hours, raws, modes, flags)| {
             let window = window_for(day, hours);
-            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
             let after = apply(&stored, &reconcile(&stored, &fetched, &account, window));
             let ids = calendar_ids(&calendars);
             for event in &after {
@@ -300,9 +321,9 @@ fn no_event_survives_in_a_calendar_the_fetch_dropped() {
 fn a_second_reconcile_of_its_own_result_is_empty() {
     property(
         scenario(),
-        |_cx, (stored, account, calendars, day, hours, raws, modes)| {
+        |_cx, (stored, account, calendars, day, hours, raws, modes, flags)| {
             let window = window_for(day, hours);
-            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
             let after = apply(&stored, &reconcile(&stored, &fetched, &account, window));
             assert_eq!(
                 reconcile(&after, &fetched, &account, window),
@@ -315,12 +336,120 @@ fn a_second_reconcile_of_its_own_result_is_empty() {
 }
 
 #[test]
+fn an_incomplete_calendar_is_never_a_reason_to_delete() {
+    property(
+        scenario(),
+        |_cx, (stored, account, calendars, day, hours, raws, modes, flags)| {
+            let window = window_for(day, hours);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
+            let plan = reconcile(&stored, &fetched, &account, window);
+            let incomplete: BTreeSet<&str> =
+                fetched.incomplete.iter().map(String::as_str).collect();
+
+            for key in &plan.delete {
+                assert!(
+                    !incomplete.contains(key.calendar.as_str()),
+                    "deleted {:?} from an incomplete calendar",
+                    key
+                );
+            }
+
+            // The events an incomplete calendar did return are still stored: incompleteness
+            // only suppresses deletes, never upserts.
+            let ids = calendar_ids(&calendars);
+            let mut fresh: BTreeMap<EventKey, Event> = BTreeMap::new();
+            for event in &fetched.events {
+                if event.key.account == account && ids.contains(event.key.calendar.as_str()) {
+                    fresh.insert(event.key.clone(), event.clone());
+                }
+            }
+            let after: BTreeMap<EventKey, Event> = apply(&stored, &plan)
+                .into_iter()
+                .map(|e| (e.key.clone(), e))
+                .collect();
+            for (key, event) in &fresh {
+                if incomplete.contains(key.calendar.as_str()) {
+                    assert_eq!(
+                        after.get(key),
+                        Some(event),
+                        "an event of the incomplete calendar {} was not stored",
+                        key.calendar
+                    );
+                }
+            }
+        },
+    )
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn the_window_moving_on_is_not_an_upstream_deletion() {
+    // Re-sync over a later window whose fetch is exactly the stored events overlapping it,
+    // which is what an unchanged upstream looks like. Nothing may be deleted: an event that
+    // merely fell behind the window is still cached, not gone.
+    let slide_gen = gens::tuple((
+        gens::vec(event_gen(), 0..=12),
+        account_gen(),
+        gens::i64_range(0..=3),
+        gens::i64_range(1..=96),
+    ));
+    property(slide_gen, |_cx, (stored, account, slide, hours)| {
+        let later = Window {
+            start: anchor() + slide * DAY,
+            end: anchor() + slide * DAY + hours * 3_600,
+        };
+        let calendars: BTreeSet<String> = stored
+            .iter()
+            .filter(|event| event.key.account == account)
+            .map(|event| event.key.calendar.clone())
+            .collect();
+        let fetched = Fetched {
+            calendars: calendars
+                .iter()
+                .map(|id| Calendar {
+                    id: id.clone(),
+                    name: id.clone(),
+                })
+                .collect(),
+            incomplete: Vec::new(),
+            events: stored
+                .iter()
+                .filter(|event| event.key.account == account && later.overlaps(event))
+                .cloned()
+                .collect(),
+            warnings: Vec::new(),
+        };
+
+        let plan = reconcile(&stored, &fetched, &account, later);
+        assert!(
+            plan.delete.is_empty(),
+            "the window sliding forward deleted {:?}",
+            plan.delete
+        );
+        let changes = changes_for_plan(&stored, &plan);
+        assert!(
+            changes
+                .iter()
+                .all(|change| change.kind != ChangeType::EventRemoved),
+            "the window sliding forward reported removals"
+        );
+        let before: BTreeSet<EventKey> = dedup(&stored).into_iter().map(|e| e.key).collect();
+        let after: BTreeSet<EventKey> =
+            fold(&stored, &changes).into_iter().map(|e| e.key).collect();
+        assert_eq!(after, before);
+    })
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
 fn plans_are_minimal_sorted_and_disjoint() {
     property(
         scenario(),
-        |_cx, (stored, account, calendars, day, hours, raws, modes)| {
+        |_cx, (stored, account, calendars, day, hours, raws, modes, flags)| {
             let window = window_for(day, hours);
-            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window);
+            let fetched = fetched_for(&account, &calendars, &stored, &raws, &modes, window, &flags);
             let plan = reconcile(&stored, &fetched, &account, window);
 
             let stored_map: BTreeMap<EventKey, Event> = dedup(&stored)
@@ -412,6 +541,7 @@ fn reconcile_handles_a_vanished_calendar_a_window_delete_and_a_new_event() {
         other_account.clone(),
     ];
     let fetched = Fetched {
+        incomplete: Vec::new(),
         calendars: vec![calendar("c1")],
         events: vec![fresh.clone()],
         warnings: Vec::new(),
@@ -440,6 +570,7 @@ fn reconcile_is_a_no_op_when_the_fetch_matches_the_store() {
     let a = event("a", "c1", "e1", 100, 200);
     let b = event("a", "c1", "e2", 20_000, 20_100);
     let fetched = Fetched {
+        incomplete: Vec::new(),
         calendars: vec![calendar("c1")],
         events: vec![a.clone(), b.clone()],
         warnings: Vec::new(),
@@ -460,6 +591,7 @@ fn duplicate_fetched_keys_keep_the_last_one() {
     last.start = 300;
     last.end = 400;
     let fetched = Fetched {
+        incomplete: Vec::new(),
         calendars: vec![calendar("c1")],
         events: vec![first, last.clone()],
         warnings: Vec::new(),
@@ -479,6 +611,7 @@ fn a_fetched_event_in_an_unlisted_calendar_does_not_restore_it() {
     // A gone calendar must stay gone: the stray event is ignored and the stored one is deleted.
     let stored = event("a", "c2", "e1", 100, 200);
     let fetched = Fetched {
+        incomplete: Vec::new(),
         calendars: vec![calendar("c1")],
         events: vec![stored.clone()],
         warnings: Vec::new(),

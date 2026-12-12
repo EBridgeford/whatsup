@@ -1,8 +1,11 @@
-//! An RFC 4791 CalDAV client (Fastmail / Cyrus compatible), sans-IO.
+//! An RFC 4791 CalDAV client (Cyrus and other caldav servers), sans-IO.
 //!
 //! The machine discovers the principal and the calendar home, lists the calendars and
 //! runs one `calendar-query` REPORT per calendar, asking the server to expand recurrence
-//! sets into single instances. It never touches the network itself.
+//! sets into single instances. A calendar whose events could not be read in full (a
+//! `calendar-data` propstat failure such as Cyrus's 422 "too many instances", or a 403/404
+//! on its REPORT) is still listed but reported as incomplete. It never touches the network
+//! itself.
 
 use std::mem;
 
@@ -355,7 +358,7 @@ struct Collection {
 }
 
 /// Where the sync is: it always sits waiting for the answer to the request it just sent.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Start,
     Principal,
@@ -379,6 +382,14 @@ pub struct CaldavSync {
     /// The URL of the request whose answer is being handled now.
     awaiting: String,
     fetched: Fetched,
+}
+
+/// Records `id` as incomplete once, with a warning saying why.
+fn note_incomplete(fetched: &mut Fetched, id: &str, reason: String) {
+    fetched.warnings.push(reason);
+    if !fetched.incomplete.iter().any(|known| known == id) {
+        fetched.incomplete.push(id.to_owned());
+    }
 }
 
 impl CaldavSync {
@@ -555,10 +566,17 @@ impl CaldavSync {
         };
         for dav_response in responses {
             if !dav_response.status_ok {
-                self.fetched.warnings.push(format!(
-                    "{}: the server could not expand this resource (too many instances?); skipped",
-                    dav_response.href
-                ));
+                // The resource's calendar-data propstat failed (Cyrus answers 422 for "too many
+                // instances"): this calendar's events are partial, so nothing in it may be
+                // deleted on the strength of this fetch.
+                note_incomplete(
+                    &mut self.fetched,
+                    &id,
+                    format!(
+                        "{}: the server could not expand this resource (too many instances?); skipped",
+                        dav_response.href
+                    ),
+                );
                 continue;
             }
             let mut data: Option<&str> = None;
@@ -605,6 +623,19 @@ impl Machine for CaldavSync {
             ))));
         }
         if !is_success(response.status) {
+            if self.state == State::Report && matches!(response.status, 403 | 404) {
+                // One calendar's REPORT was refused: keep the calendar listed, remember that its
+                // slice is incomplete, say so, and go on with the other calendars.
+                if let Some(id) = self.collections.get(self.next).map(|c| c.id.clone()) {
+                    note_incomplete(
+                        &mut self.fetched,
+                        &id,
+                        format!("calendar {id}: answered {}", response.status),
+                    );
+                }
+                self.next += 1;
+                return self.start_next_report();
+            }
             return Step::Done(Err(SourceError::Http {
                 status: response.status,
                 url,

@@ -20,7 +20,7 @@ const UNEXPANDED: &str = include_str!("fixtures/caldav/resource_unexpanded.ics")
 const BASE: &str = "https://caldav.example.com/";
 const USER: &str = "kittens@example.com";
 const PASSWORD: &str = "app-password";
-const ACCOUNT: &str = "fastmail";
+const ACCOUNT: &str = "caldav";
 
 const UID_WEEKLY: &str = "add65fb2-ebdb-455b-b346-8c8673064b27";
 const UID_BIRTHDAY: &str = "9b2f0c1e-5a4d-4e77-9c1b-2f8e6d0a3c11";
@@ -379,11 +379,33 @@ fn scripted_sync_warns_when_the_server_cannot_expand_a_resource() {
     let (output, _requests) = run_script(answers);
     let fetched = output.unwrap();
     assert_eq!(fetched.calendars.len(), 2);
+    assert_eq!(
+        fetched.incomplete,
+        vec![DEFAULT_ID.to_owned()],
+        "the calendar with the unexpandable resource is listed but incomplete"
+    );
     assert_eq!(fetched.events, vec![dentist()]);
     assert_eq!(fetched.warnings.len(), 1, "{:?}", fetched.warnings);
     let warning = &fetched.warnings[0];
     assert!(warning.contains(UID_EXPAND_LIMIT), "{warning}");
     assert!(warning.contains("could not expand"), "{warning}");
+}
+
+#[test]
+fn scripted_sync_keeps_a_calendar_whose_report_was_refused_but_marks_it_incomplete() {
+    let mut answers = discovery();
+    answers.push(answer(403, ""));
+    answers.push(answer(207, QUERY_PERSONAL));
+    let (output, requests) = run_script(answers);
+    let fetched = output.unwrap();
+    assert_eq!(requests.len(), 5, "the other calendar is still queried");
+    assert_eq!(fetched.calendars.len(), 2);
+    assert_eq!(fetched.incomplete, vec![DEFAULT_ID.to_owned()]);
+    assert_eq!(fetched.events, vec![dentist()]);
+    assert_eq!(fetched.warnings.len(), 1, "{:?}", fetched.warnings);
+    let warning = &fetched.warnings[0];
+    assert!(warning.contains(DEFAULT_ID), "{warning}");
+    assert!(warning.contains("403"), "{warning}");
 }
 
 #[test]

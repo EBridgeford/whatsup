@@ -21,15 +21,28 @@ pub struct SyncPlan {
 /// Plans the changes that turn `stored` into what `fetched` says the account looks like.
 ///
 /// Only keys whose `key.account` is `account` are ever touched. Fetched events for another
-/// account are ignored; duplicate fetched keys collapse to the last one. A stored event is
-/// deleted when its calendar is absent from `fetched.calendars` (the calendar is gone) or when
-/// it overlaps `window` and its key was not fetched (it was deleted, moved or otherwise
-/// changed upstream), except that a key which was fetched is never both deleted and upserted.
+/// account are ignored; duplicate fetched keys collapse to the last one. Fetched events are
+/// upserted when they are new or differ from the stored copy, in complete and incomplete
+/// calendars alike.
+///
+/// A stored event is deleted when its calendar is absent from `fetched.calendars` (the calendar
+/// was not listed, so it is gone upstream) or when its calendar is listed and complete, it
+/// overlaps `window` and its key was not fetched (it was deleted, moved or otherwise changed
+/// upstream). Nothing is ever deleted from a calendar listed in `fetched.incomplete`: a partial
+/// fetch is not evidence that anything vanished. Events outside `window` are never deleted by a
+/// sync: the rolling window moving on is not an upstream deletion. A key which was fetched is
+/// never both deleted and upserted.
 ///
 /// Fetched events whose calendar is not listed in `fetched.calendars` are ignored: such a
 /// calendar is treated as gone, and a gone calendar must not be repopulated.
 pub fn reconcile(stored: &[Event], fetched: &Fetched, account: &str, window: Window) -> SyncPlan {
     let calendars: BTreeSet<&str> = fetched.calendars.iter().map(|c| c.id.as_str()).collect();
+    let incomplete: BTreeSet<&str> = fetched
+        .incomplete
+        .iter()
+        .map(String::as_str)
+        .filter(|id| calendars.contains(id))
+        .collect();
 
     // The fresh view of this account: one event per key, the last fetched occurrence winning.
     let mut fresh: BTreeMap<EventKey, Event> = BTreeMap::new();
@@ -57,7 +70,10 @@ pub fn reconcile(stored: &[Event], fetched: &Fetched, account: &str, window: Win
         if key.account != account || fresh.contains_key(key) {
             continue;
         }
-        if !calendars.contains(key.calendar.as_str()) || window.overlaps(event) {
+        let calendar = key.calendar.as_str();
+        if !calendars.contains(calendar)
+            || (!incomplete.contains(calendar) && window.overlaps(event))
+        {
             delete.push(key.clone());
         }
     }
