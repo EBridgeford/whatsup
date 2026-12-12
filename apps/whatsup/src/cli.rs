@@ -5,9 +5,19 @@
 //! wrong. Every value it accepts has been checked before the shell touches the world.
 
 use whatsup_core::time::parse_rfc3339;
+use whatsup_store::Access;
 
 /// The version `--version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The one line `--version` prints: the version, the build revision and the schema.
+pub fn version_line() -> String {
+    let rev = option_env!("WHATSUP_REV").unwrap_or("unknown");
+    format!(
+        "whatsup {VERSION} rev={rev} schema={}",
+        whatsup_store::SCHEMA
+    )
+}
 
 /// How many days `sync` fetches when `--days` is absent.
 pub const DEFAULT_DAYS: i64 = 30;
@@ -33,25 +43,37 @@ GLOBAL OPTIONS (before the command):
   --now RFC3339         Pretend the current instant is this RFC 3339 time
 
 COMMANDS:
-  account add google NAME --client-file FILE [--api-base URL]
+  account add google NAME --client-file FILE [--access read-only|modify] [--api-base URL]
         Sign in to Google with a downloaded desktop-app client JSON and store the account.
-  account add caldav NAME --url URL --user USER
+        --access modify also asks for permission to create events there; it defaults to
+        read-only.
+  account add caldav NAME --url URL --user USER [--access read-only|modify]
         Store a CalDAV account. --url is the server's CalDAV root and is required; there is
-        no default. The password is read from stdin, one line.
+        no default. The password is read from stdin, one line. --access defaults to
+        read-only.
   account list
-        Print one line per account: name=... kind=... username=... url=... (never secrets).
+        Print one line per account: name=... kind=... access=... username=... url=...
+        (never secrets).
   account remove NAME
         Forget an account, its cached events and its stored secret.
+  agents list
+        Print one line per client in the grants file: client=NAME write=true|false.
+  agents allow CLIENT
+        Let this client create events. Only a person at a terminal can do this: it asks on
+        stderr for the client's name and grants it only when the name is typed exactly.
+  agents revoke CLIENT
+        Take the grant back. No terminal is needed.
   sync [--days N] [--account NAME]
         Fetch every account, or only NAME, into the cache over [now - 1 day, now + N days);
         N is 1 to 366 and defaults to 30.
-  mcp
-        Serve the Model Context Protocol on stdin and stdout.
+  mcp [--client CLIENT]
+        Serve the Model Context Protocol on stdin and stdout. --client fixes which client
+        this server acts for; without it, no client may create events.
 
   --help                Print this text.
   --version             Print the version.
 
-Account names are 1 to 32 characters of a-z, 0-9 and -.
+Account and client names are 1 to 32 characters of a-z, 0-9 and -.
 ";
 
 /// What the user asked for, after the global flags.
@@ -63,21 +85,32 @@ pub enum Command {
         name: String,
         client_file: String,
         api_base: Option<String>,
+        access: Access,
     },
     AccountAddCaldav {
         name: String,
         user: String,
         url: String,
+        access: Access,
     },
     AccountList,
     AccountRemove {
         name: String,
     },
+    AgentsList,
+    AgentsAllow {
+        client: String,
+    },
+    AgentsRevoke {
+        client: String,
+    },
     Sync {
         days: i64,
         account: Option<String>,
     },
-    Mcp,
+    Mcp {
+        client: Option<String>,
+    },
 }
 
 /// The global flags plus the command they apply to.
@@ -129,6 +162,16 @@ pub fn parse(args: &[&str]) -> Result<Invocation, String> {
 
 /// One account name, checked against the documented rule.
 pub fn account_name(name: &str) -> Result<&str, String> {
+    checked_name("account", name)
+}
+
+/// One MCP client name, which follows the same rule as an account name.
+pub fn client_name(name: &str) -> Result<&str, String> {
+    checked_name("client", name)
+}
+
+/// A name of 1 to [`MAX_NAME`] characters of a-z, 0-9 and -, or the sentence saying why not.
+fn checked_name<'a>(what: &str, name: &'a str) -> Result<&'a str, String> {
     let length_ok = !name.is_empty() && name.len() <= MAX_NAME;
     let chars_ok = name
         .bytes()
@@ -137,9 +180,23 @@ pub fn account_name(name: &str) -> Result<&str, String> {
         Ok(name)
     } else {
         Err(format!(
-            "account name {name:?} must be 1 to {MAX_NAME} characters of a-z, 0-9 and -"
+            "{what} name {name:?} must be 1 to {MAX_NAME} characters of a-z, 0-9 and -"
         ))
     }
+}
+
+/// The `--access` value: read-only or modify.
+fn access_value(value: &str) -> Result<Access, String> {
+    Access::parse(value)
+        .ok_or_else(|| format!("--access must be read-only or modify, not {value:?}"))
+}
+
+/// Records one `--access` value, refusing a second one.
+fn set_access(slot: Option<Access>, value: &str) -> Result<Option<Access>, String> {
+    if slot.is_some() {
+        return Err("--access given twice".to_owned());
+    }
+    Ok(Some(access_value(value)?))
 }
 
 /// Stores `value` in `slot`, refusing a flag that was given twice.
@@ -182,6 +239,7 @@ fn command(args: &[&str]) -> Result<Command, String> {
         ["--help"] => Ok(Command::Help),
         ["--version"] => Ok(Command::Version),
         ["account", rest @ ..] => account_command(rest),
+        ["agents", rest @ ..] => agents_command(rest),
         ["sync", rest @ ..] => sync_command(rest),
         ["mcp", rest @ ..] => mcp_command(rest),
         [other, ..] => Err(format!("unknown command {other:?}; run `whatsup --help`")),
@@ -214,6 +272,7 @@ fn google_command(name: &str, args: &[&str]) -> Result<Command, String> {
     let name = account_name(name)?.to_owned();
     let mut client_file: Option<String> = None;
     let mut api_base: Option<String> = None;
+    let mut access: Option<Access> = None;
     let mut rest = args;
     while let [flag, tail @ ..] = rest {
         match *flag {
@@ -235,6 +294,13 @@ fn google_command(name: &str, args: &[&str]) -> Result<Command, String> {
                 }
                 [] => return Err("--api-base needs a URL".to_owned()),
             },
+            "--access" => match tail {
+                [value, tail @ ..] => {
+                    access = set_access(access, value)?;
+                    rest = tail;
+                }
+                [] => return Err("--access needs read-only or modify".to_owned()),
+            },
             other => {
                 return Err(format!(
                     "unknown argument {other:?} for `account add google`"
@@ -249,6 +315,7 @@ fn google_command(name: &str, args: &[&str]) -> Result<Command, String> {
         name,
         client_file,
         api_base,
+        access: access.unwrap_or(Access::ReadOnly),
     })
 }
 
@@ -256,6 +323,7 @@ fn caldav_command(name: &str, args: &[&str]) -> Result<Command, String> {
     let name = account_name(name)?.to_owned();
     let mut user: Option<String> = None;
     let mut url: Option<String> = None;
+    let mut access: Option<Access> = None;
     let mut rest = args;
     while let [flag, tail @ ..] = rest {
         match *flag {
@@ -277,6 +345,13 @@ fn caldav_command(name: &str, args: &[&str]) -> Result<Command, String> {
                 }
                 [] => return Err("--url needs a URL".to_owned()),
             },
+            "--access" => match tail {
+                [value, tail @ ..] => {
+                    access = set_access(access, value)?;
+                    rest = tail;
+                }
+                [] => return Err("--access needs read-only or modify".to_owned()),
+            },
             other => {
                 return Err(format!(
                     "unknown argument {other:?} for `account add caldav`"
@@ -292,7 +367,12 @@ fn caldav_command(name: &str, args: &[&str]) -> Result<Command, String> {
             "`account add caldav` needs --url URL: there is no default CalDAV URL".to_owned(),
         );
     };
-    Ok(Command::AccountAddCaldav { name, user, url })
+    Ok(Command::AccountAddCaldav {
+        name,
+        user,
+        url,
+        access: access.unwrap_or(Access::ReadOnly),
+    })
 }
 
 fn sync_command(args: &[&str]) -> Result<Command, String> {
@@ -331,9 +411,46 @@ fn sync_command(args: &[&str]) -> Result<Command, String> {
 }
 
 fn mcp_command(args: &[&str]) -> Result<Command, String> {
+    let mut client: Option<String> = None;
+    let mut rest = args;
+    while let [flag, tail @ ..] = rest {
+        match *flag {
+            "--client" => match tail {
+                [value, tail @ ..] => {
+                    let name = client_name(value)?.to_owned();
+                    if client.is_some() {
+                        return Err("--client given twice".to_owned());
+                    }
+                    client = Some(name);
+                    rest = tail;
+                }
+                [] => return Err("--client needs a client name".to_owned()),
+            },
+            other => return Err(format!("unknown argument {other:?} for `mcp`")),
+        }
+    }
+    Ok(Command::Mcp { client })
+}
+
+/// `agents list`, `agents allow CLIENT` and `agents revoke CLIENT`.
+fn agents_command(args: &[&str]) -> Result<Command, String> {
     match args {
-        [] => Ok(Command::Mcp),
-        [other, ..] => Err(format!("unknown argument {other:?} for `mcp`")),
+        [] => Err("`agents` needs a command: list, allow or revoke".to_owned()),
+        ["list"] => Ok(Command::AgentsList),
+        ["list", ..] => Err("`agents list` takes no arguments".to_owned()),
+        ["allow", client] => Ok(Command::AgentsAllow {
+            client: client_name(client)?.to_owned(),
+        }),
+        ["allow"] => Err("`agents allow` needs a client name".to_owned()),
+        ["allow", ..] => Err("`agents allow` takes exactly one client name".to_owned()),
+        ["revoke", client] => Ok(Command::AgentsRevoke {
+            client: client_name(client)?.to_owned(),
+        }),
+        ["revoke"] => Err("`agents revoke` needs a client name".to_owned()),
+        ["revoke", ..] => Err("`agents revoke` takes exactly one client name".to_owned()),
+        [other, ..] => Err(format!(
+            "unknown agents command {other:?}; use list, allow or revoke"
+        )),
     }
 }
 
@@ -406,6 +523,7 @@ mod tests {
                 name: "work".to_owned(),
                 client_file: "/tmp/client.json".to_owned(),
                 api_base: Some("http://127.0.0.1:8080/base".to_owned()),
+                access: Access::ReadOnly,
             }
         );
         assert_eq!(
@@ -422,6 +540,26 @@ mod tests {
                 name: "work".to_owned(),
                 client_file: "c.json".to_owned(),
                 api_base: None,
+                access: Access::ReadOnly,
+            }
+        );
+        assert_eq!(
+            parsed(&[
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "c.json",
+                "--access",
+                "modify",
+            ])
+            .command,
+            Command::AccountAddGoogle {
+                name: "work".to_owned(),
+                client_file: "c.json".to_owned(),
+                api_base: None,
+                access: Access::Modify,
             }
         );
         for bad in [
@@ -446,6 +584,37 @@ mod tests {
                 "--api-base",
                 "ftp://example.com",
             ],
+            vec![
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "a",
+                "--access",
+            ],
+            vec![
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "a",
+                "--access",
+                "write",
+            ],
+            vec![
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "a",
+                "--access",
+                "modify",
+                "--access",
+                "read-only",
+            ],
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
@@ -469,6 +638,28 @@ mod tests {
                 name: "home".to_owned(),
                 user: "kittens@example.com".to_owned(),
                 url: "http://127.0.0.1:9/dav".to_owned(),
+                access: Access::ReadOnly,
+            }
+        );
+        assert_eq!(
+            parsed(&[
+                "account",
+                "add",
+                "caldav",
+                "home",
+                "--url",
+                "http://127.0.0.1:9/dav",
+                "--user",
+                "kittens@example.com",
+                "--access",
+                "modify",
+            ])
+            .command,
+            Command::AccountAddCaldav {
+                name: "home".to_owned(),
+                user: "kittens@example.com".to_owned(),
+                url: "http://127.0.0.1:9/dav".to_owned(),
+                access: Access::Modify,
             }
         );
         // Without --url there is no default: it is a usage error.
@@ -614,10 +805,77 @@ mod tests {
     }
 
     #[test]
-    fn mcp_takes_no_arguments() {
-        assert_eq!(parsed(&["mcp"]).command, Command::Mcp);
-        assert!(parse(&["mcp", "extra"]).is_err());
-        assert!(parse(&["mcp", "--notifier", "/bin/true"]).is_err());
+    fn mcp_fixes_the_client_it_serves() {
+        assert_eq!(parsed(&["mcp"]).command, Command::Mcp { client: None });
+        assert_eq!(
+            parsed(&["mcp", "--client", "opencode"]).command,
+            Command::Mcp {
+                client: Some("opencode".to_owned())
+            }
+        );
+        for bad in [
+            vec!["mcp", "extra"],
+            vec!["mcp", "--notifier", "/bin/true"],
+            vec!["mcp", "--client"],
+            vec!["mcp", "--client", "OpenCode"],
+            vec!["mcp", "--client", "a", "--client", "b"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        // The client name rule is the account name rule.
+        let error = parse(&["mcp", "--client", "OpenCode"]).unwrap_err();
+        assert!(error.contains("client name"), "{error}");
+        for needle in ["1 to 32", "a-z, 0-9 and -"] {
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
+    fn agents_list_allow_and_revoke_take_a_checked_client_name() {
+        assert_eq!(parsed(&["agents", "list"]).command, Command::AgentsList);
+        assert_eq!(
+            parsed(&["agents", "allow", "opencode"]).command,
+            Command::AgentsAllow {
+                client: "opencode".to_owned()
+            }
+        );
+        assert_eq!(
+            parsed(&["agents", "revoke", "opencode"]).command,
+            Command::AgentsRevoke {
+                client: "opencode".to_owned()
+            }
+        );
+        for bad in [
+            vec!["agents"],
+            vec!["agents", "list", "extra"],
+            vec!["agents", "allow"],
+            vec!["agents", "allow", "a", "b"],
+            vec!["agents", "allow", "OpenCode"],
+            vec!["agents", "revoke"],
+            vec!["agents", "revoke", "a", "b"],
+            vec!["agents", "revoke", "work_1"],
+            vec!["agents", "frobnicate"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_version_line_names_the_version_revision_and_schema() {
+        let line = version_line();
+        assert!(
+            line.starts_with(&format!("whatsup {VERSION} rev=")),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(&format!(" schema={}", whatsup_store::SCHEMA)),
+            "{line}"
+        );
+        // `whatsup <version> rev=<rev> schema=<schema>`, with a revision always present.
+        let tokens: Vec<&str> = line.split(' ').collect();
+        assert_eq!(tokens.len(), 4, "{line}");
+        let rev = tokens[2].trim_start_matches("rev=");
+        assert!(!rev.is_empty(), "{line}");
     }
 
     #[test]
@@ -678,12 +936,17 @@ mod tests {
             "Calendar events from upstream accounts (kinds: google, caldav) into one local profile,",
             "--profile PATH",
             "--now RFC3339",
-            "account add google NAME --client-file FILE [--api-base URL]",
-            "account add caldav NAME --url URL --user USER",
+            "account add google NAME --client-file FILE [--access read-only|modify] [--api-base URL]",
+            "account add caldav NAME --url URL --user USER [--access read-only|modify]",
             "account list",
+            "name=... kind=... access=... username=... url=...",
             "account remove NAME",
+            "agents list",
+            "client=NAME write=true|false",
+            "agents allow CLIENT",
+            "agents revoke CLIENT",
             "sync [--days N] [--account NAME]",
-            "mcp",
+            "mcp [--client CLIENT]",
             "--help",
             "--version",
         ] {

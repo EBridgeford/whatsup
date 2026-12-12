@@ -9,7 +9,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
 use whatsup_core::google::{self, GoogleEndpoints};
 use whatsup_core::http::SourceError;
-use whatsup_store::{Account, AccountKind, Store};
+use whatsup_store::{Access, Account, AccountKind, Store};
 
 use crate::net;
 use crate::secrets::{GoogleSecret, Secrets};
@@ -35,40 +35,48 @@ const VERIFIER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 pub const SIGNED_IN_PAGE: &str = "whatsup is signed in. You can close this tab.";
 
 /// Stores a CalDAV account; the password comes from stdin, one line.
-pub fn add_caldav(profile: &Path, name: &str, user: &str, url: &str) -> Result<()> {
+pub fn add_caldav(profile: &Path, name: &str, user: &str, url: &str, access: Access) -> Result<()> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     let password = line.trim_end_matches(['\n', '\r']).to_owned();
     if password.is_empty() {
         return Err("the password on stdin is empty; nothing was stored".into());
     }
-    Secrets::new(profile).write_password(name, &password)?;
-    let mut store = Store::open(profile)?;
-    store.put_account(&Account {
-        name: name.to_owned(),
-        kind: AccountKind::Caldav,
-        url: url.to_owned(),
-        username: user.to_owned(),
-    })?;
-    println!("account={name} added kind=caldav");
+    let previous = previous_account(profile, name)?;
+    let secret = Secrets::reference_for(name);
+    Secrets::new(profile).write_password(&secret, &password)?;
+    store_account(
+        profile,
+        &Account {
+            name: name.to_owned(),
+            kind: AccountKind::Caldav,
+            url: url.to_owned(),
+            username: user.to_owned(),
+            access,
+            secret: secret.clone(),
+        },
+    )?;
+    drop_replaced_secret(profile, previous.as_ref(), &secret)?;
+    println!(
+        "account={name} added kind=caldav access={}",
+        access.as_str()
+    );
     Ok(())
 }
 
-/// Prints every stored account without ever printing a secret.
+/// Prints every account in the profile's accounts file, without ever printing a secret.
 ///
-/// Reading never creates or replaces a profile: a profile without a database simply has
-/// no accounts yet.
+/// Reading never creates or replaces a profile: a profile with no accounts file simply
+/// has no accounts yet.
 pub fn list(profile: &Path) -> Result<()> {
-    let reader = match whatsup_store::Reader::open(profile) {
-        Ok(reader) => reader,
-        Err(whatsup_store::Error::Missing(_)) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for account in reader.accounts()? {
+    let mut accounts = whatsup_store::load_accounts(profile)?;
+    accounts.sort_by(|left, right| left.name.cmp(&right.name));
+    for account in accounts {
         println!(
-            "name={} kind={} username={} url={}",
+            "name={} kind={} access={} username={} url={}",
             account.name,
             account.kind.as_str(),
+            account.access.as_str(),
             account.username,
             account.url
         );
@@ -76,15 +84,37 @@ pub fn list(profile: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Forgets an account, its cached events and its secret, and records the removal.
+/// Forgets an account: its definition, its secret and its cached events.
 pub fn remove(profile: &Path, name: &str, now: i64) -> Result<()> {
-    let mut store = Store::open(profile)?;
-    let existed = store.remove_account(name, now)?;
-    Secrets::new(profile).remove(name)?;
-    if !existed {
+    let Some(account) = whatsup_store::drop_account(profile, name)? else {
         return Err(format!("there is no account named {name}").into());
-    }
+    };
+    Secrets::new(profile).remove(&account.secret)?;
+    Store::open(profile)?.remove_account(name, now)?;
     println!("account={name} removed");
+    Ok(())
+}
+
+/// The account the file holds under `name`, if any: what a re-add replaces.
+fn previous_account(profile: &Path, name: &str) -> Result<Option<Account>> {
+    Ok(whatsup_store::load_accounts(profile)?
+        .into_iter()
+        .find(|account| account.name == name))
+}
+
+/// Puts one account in the profile's accounts file, replacing one of the same name.
+fn store_account(profile: &Path, account: &Account) -> Result<()> {
+    whatsup_store::put_account(profile, account)?;
+    Ok(())
+}
+
+/// Removes the secret of a replaced account that used a different reference.
+fn drop_replaced_secret(profile: &Path, previous: Option<&Account>, secret: &str) -> Result<()> {
+    if let Some(previous) = previous
+        && previous.secret != secret
+    {
+        Secrets::new(profile).remove(&previous.secret)?;
+    }
     Ok(())
 }
 
@@ -94,6 +124,7 @@ pub fn add_google(
     name: &str,
     client_file: &Path,
     api_base: Option<String>,
+    access: Access,
 ) -> Result<()> {
     let text = std::fs::read_to_string(client_file)
         .map_err(|error| format!("cannot read {}: {error}", client_file.display()))?;
@@ -104,12 +135,14 @@ pub fn add_google(
     let redirect_uri = format!("http://127.0.0.1:{port}");
     let verifier = random_verifier()?;
     let state = random_state()?;
+    let wanted = google::scope(access == Access::Modify);
     let url = google::authorize_url(
         &endpoints,
         &client_id,
         &redirect_uri,
         &state,
         &code_challenge(&verifier),
+        wanted,
     );
     println!("Open this URL in your browser to sign in:");
     println!("{url}");
@@ -126,28 +159,53 @@ pub fn add_google(
     );
     let response = net::send(exchange).map_err(|error| error.to_string())?;
     let token = google::parse_token_response(&response).map_err(|error| error.to_string())?;
+    // A token answer that names its scopes must cover what was asked for; one that names
+    // none granted exactly the request.
+    if let Some(granted) = &token.scope {
+        let missing: Vec<&str> = wanted
+            .split_whitespace()
+            .filter(|scope| !granted.split_whitespace().any(|have| have == *scope))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the sign-in did not grant {}; nothing was stored",
+                missing.join(" and ")
+            )
+            .into());
+        }
+    }
     let Some(refresh_token) = token.refresh_token else {
         return Err(
             "Google handed back no refresh token; remove whatsup's access in your Google account              and run this again"
                 .into(),
         );
     };
+    let previous = previous_account(profile, name)?;
+    let secret = Secrets::reference_for(name);
     Secrets::new(profile).write_google(
-        name,
+        &secret,
         &GoogleSecret {
             client_id,
             client_secret,
             refresh_token,
         },
     )?;
-    let mut store = Store::open(profile)?;
-    store.put_account(&Account {
-        name: name.to_owned(),
-        kind: AccountKind::Google,
-        url: api_base.unwrap_or_default(),
-        username: String::new(),
-    })?;
-    println!("account={name} added kind=google");
+    store_account(
+        profile,
+        &Account {
+            name: name.to_owned(),
+            kind: AccountKind::Google,
+            url: api_base.unwrap_or_default(),
+            username: String::new(),
+            access,
+            secret: secret.clone(),
+        },
+    )?;
+    drop_replaced_secret(profile, previous.as_ref(), &secret)?;
+    println!(
+        "account={name} added kind=google access={}",
+        access.as_str()
+    );
     Ok(())
 }
 

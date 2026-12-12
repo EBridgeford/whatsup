@@ -1,5 +1,7 @@
 //! Syncing every account into the cache and saying how it went.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 use whatsup_core::event::{Fetched, Window};
 use whatsup_core::feed::RETAIN_SECONDS;
@@ -11,6 +13,7 @@ use whatsup_store::{Account, AccountKind, Store, SyncState};
 use crate::clock::Zones;
 use crate::net;
 use crate::secrets::Secrets;
+use whatsup_store::load_accounts;
 
 /// How much of the past every sync looks at.
 const PAST: i64 = 86_400;
@@ -40,17 +43,19 @@ pub fn window(now: i64, days: i64) -> Window {
     }
 }
 
-/// Syncs every stored account, or only `only`, then prunes what is older than retention.
+/// Syncs every account of `profile`, or only `only`, then prunes what is older than retention.
 ///
-/// A name that no account has is an error: the caller asked for something that is not there.
+/// The accounts are read from the profile's accounts file on every call. A name that no
+/// account has is an error: the caller asked for something that is not there.
 pub fn sync_all(
     store: &mut Store,
     secrets: &Secrets,
+    profile: &Path,
     now: i64,
     window: Window,
     only: Option<&str>,
 ) -> std::result::Result<Vec<Outcome>, Box<dyn std::error::Error>> {
-    let accounts = store.accounts()?;
+    let accounts = load_accounts(profile)?;
     let selected: Vec<&Account> = match only {
         None => accounts.iter().collect(),
         Some(name) => {
@@ -230,12 +235,14 @@ pub fn google_endpoints(account: &Account) -> GoogleEndpoints {
     }
 }
 
-fn fetch_google(
+/// A fresh Google access token for `account`, renewing and storing the refresh token.
+///
+/// The one token refresh the shell has: sync and event creation both use it.
+pub fn google_access_token(
     secrets: &Secrets,
     account: &Account,
-    window: Window,
-) -> std::result::Result<Fetched, String> {
-    let secret = secrets.google(&account.name)?;
+) -> std::result::Result<String, String> {
+    let secret = secrets.google(&account.secret)?;
     let endpoints = google_endpoints(account);
     let request = google::refresh_request(
         &endpoints,
@@ -252,9 +259,19 @@ fn fetch_google(
         other => other.to_string(),
     })?;
     if let Some(refresh_token) = token.refresh_token {
-        secrets.update_google_refresh_token(&account.name, &refresh_token)?;
+        secrets.update_google_refresh_token(&account.secret, &refresh_token)?;
     }
-    let mut machine = GoogleSync::new(endpoints, &account.name, &token.access_token, window);
+    Ok(token.access_token)
+}
+
+fn fetch_google(
+    secrets: &Secrets,
+    account: &Account,
+    window: Window,
+) -> std::result::Result<Fetched, String> {
+    let access_token = google_access_token(secrets, account)?;
+    let endpoints = google_endpoints(account);
+    let mut machine = GoogleSync::new(endpoints, &account.name, &access_token, window);
     http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
 }
 
@@ -263,7 +280,7 @@ fn fetch_caldav(
     account: &Account,
     window: Window,
 ) -> std::result::Result<Fetched, String> {
-    let password = secrets.password(&account.name)?;
+    let password = secrets.password(&account.secret)?;
     let mut machine = whatsup_core::caldav::CaldavSync::new(
         &account.url,
         &account.name,

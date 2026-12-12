@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use whatsup_core::event::{Calendar, Event, EventKey, Response, Status};
 use whatsup_core::sync::SyncPlan;
-use whatsup_store::{Account, AccountKind, Store, SyncState};
+use whatsup_store::{Access, Account, AccountKind, Store, SyncState};
 
 /// The binary under test.
 pub fn binary() -> &'static str {
@@ -352,14 +352,18 @@ pub fn event(id: &str, title: &str, start: i64, end: i64) -> Event {
 /// Puts an account and its events straight into a profile, without any network.
 pub fn seed(profile: &Path, name: &str, events: &[Event]) {
     let mut store = Store::open(profile).unwrap();
-    store
-        .put_account(&Account {
+    whatsup_store::put_account(
+        profile,
+        &Account {
             name: name.to_owned(),
             kind: AccountKind::Caldav,
             url: String::new(),
             username: name.to_owned(),
-        })
-        .unwrap();
+            access: Access::Modify,
+            secret: format!("file:{name}.json"),
+        },
+    )
+    .unwrap();
     let mut calendars: Vec<Calendar> = Vec::new();
     for event in events {
         let calendar = Calendar {
@@ -473,6 +477,53 @@ pub fn add_caldav(temp: &Temp, name: &str, url: &str, user: &str, password: &str
     )
 }
 
+/// Adds a CalDAV account whose access is `access` (read-only or modify).
+pub fn add_caldav_with_access(
+    temp: &Temp,
+    name: &str,
+    url: &str,
+    user: &str,
+    password: &str,
+    access: &str,
+) -> Run {
+    run_with_stdin(
+        &temp.profile(),
+        None,
+        &[
+            "account", "add", "caldav", name, "--url", url, "--user", user, "--access", access,
+        ],
+        &format!("{password}\n"),
+    )
+}
+
+/// Writes the grants file straight, as `agents allow` would after a person confirmed.
+pub fn write_grant(profile: &Path, client: &str, write: bool) {
+    write_grants(profile, &[(client, write)]);
+}
+
+/// Writes the grants file with every entry of `grants`.
+pub fn write_grants(profile: &Path, grants: &[(&str, bool)]) {
+    std::fs::create_dir_all(profile).unwrap();
+    let clients: serde_json::Map<String, serde_json::Value> = grants
+        .iter()
+        .map(|(client, write)| ((*client).to_owned(), serde_json::json!({"write": write})))
+        .collect();
+    let value = serde_json::json!({"clients": clients});
+    std::fs::write(profile.join(GRANTS_FILE), value.to_string()).unwrap();
+}
+
+/// The grants file the binary reads and writes.
+pub const GRANTS_FILE: &str = "agent-clients.json";
+
+/// Removes the grants file, as a profile where nobody was ever allowed.
+pub fn remove_grants(profile: &Path) {
+    match std::fs::remove_file(profile.join(GRANTS_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("cannot remove the grants file: {error}"),
+    }
+}
+
 /// `xml` with the `<D:response>` holding `needle` cut out, as a server that dropped a
 /// resource answers.
 pub fn without_resource(xml: &str, needle: &str) -> String {
@@ -506,12 +557,26 @@ pub struct Mcp {
 impl Mcp {
     /// Starts `whatsup mcp` on `profile` with the clock fixed to `now`.
     pub fn start(profile: &Path, now: &str) -> Mcp {
-        let mut child = Command::new(binary())
+        Mcp::spawn(profile, now, None)
+    }
+
+    /// Starts `whatsup mcp --client CLIENT`, the only form a grant can apply to.
+    pub fn start_with_client(profile: &Path, now: &str, client: &str) -> Mcp {
+        Mcp::spawn(profile, now, Some(client))
+    }
+
+    fn spawn(profile: &Path, now: &str, client: Option<&str>) -> Mcp {
+        let mut command = Command::new(binary());
+        command
             .arg("--profile")
             .arg(profile)
             .arg("--now")
             .arg(now)
-            .arg("mcp")
+            .arg("mcp");
+        if let Some(client) = client {
+            command.arg("--client").arg(client);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

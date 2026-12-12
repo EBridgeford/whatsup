@@ -1,7 +1,9 @@
-//! Account secrets on disk: one JSON file per account under <profile>/secrets.
+//! Account secrets on disk: one JSON file per reference under <profile>/secrets.
 //!
-//! The directory is mode 0700 and each file is mode 0600, written to a temporary name
-//! and renamed into place so a reader never sees a half-written file.
+//! An account's `secret` is a reference, `file:<plain file name>`, and this is the one
+//! module that turns it into a secret and back. The directory is mode 0700 and each file
+//! is mode 0600, written to a temporary name and renamed into place so a reader never
+//! sees a half-written file.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,6 +11,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+
+/// The prefix every secret reference starts with.
+const REFERENCE_PREFIX: &str = "file:";
 
 /// What a Google account needs to refresh its access token.
 pub struct GoogleSecret {
@@ -29,26 +34,51 @@ impl Secrets {
         }
     }
 
-    fn path(&self, account: &str) -> PathBuf {
-        self.dir.join(format!("{account}.json"))
+    /// The reference an account added under `account_name` stores its secret under.
+    pub fn reference_for(account_name: &str) -> String {
+        format!("{REFERENCE_PREFIX}{account_name}.json")
     }
 
-    /// The parsed secret of one account.
-    pub fn read(&self, account: &str) -> Result<Value, String> {
-        let path = self.path(account);
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    /// The plain file name a reference names, or the sentence refusing it.
+    ///
+    /// Only `file:<plain file name>` is a reference this build understands: one name with
+    /// no `/` and no `..`, so it can never address anything outside the secrets directory.
+    fn file_name(reference: &str) -> Result<&str, String> {
+        let refuse =
+            || format!("the secret reference {reference:?} is not file:<name>; refusing it");
+        let name = reference
+            .strip_prefix(REFERENCE_PREFIX)
+            .ok_or_else(refuse)?;
+        if name.is_empty() || name.contains('/') || name.contains("..") || name == "." {
+            return Err(refuse());
+        }
+        Ok(name)
+    }
+
+    fn path(&self, reference: &str) -> Result<PathBuf, String> {
+        Ok(self.dir.join(Self::file_name(reference)?))
+    }
+
+    /// The parsed secret of one reference.
+    pub fn read(&self, reference: &str) -> Result<Value, String> {
+        let path = self.path(reference)?;
+        let text = fs::read_to_string(&path).map_err(|error| {
+            format!(
+                "cannot read the secret {reference:?} at {}: {error}",
+                path.display()
+            )
+        })?;
         serde_json::from_str(&text)
             .map_err(|error| format!("{} is not readable JSON: {error}", path.display()))
     }
 
-    /// Writes one account's secret atomically, mode 0600 in a mode 0700 directory.
-    pub fn write(&self, account: &str, value: &Value) -> Result<(), String> {
+    /// Writes one secret atomically, mode 0600 in a mode 0700 directory.
+    pub fn write(&self, reference: &str, value: &Value) -> Result<(), String> {
+        let target = self.path(reference)?;
         fs::create_dir_all(&self.dir)
             .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("cannot lock down {}: {error}", self.dir.display()))?;
-        let target = self.path(account);
         let mut temporary = target.clone().into_os_string();
         temporary.push(".new");
         let temporary = PathBuf::from(temporary);
@@ -60,7 +90,7 @@ impl Secrets {
             }
         }
         let text = serde_json::to_string_pretty(value)
-            .map_err(|error| format!("cannot encode the secret for {account}: {error}"))?;
+            .map_err(|error| format!("cannot encode the secret {reference:?}: {error}"))?;
         {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -78,9 +108,9 @@ impl Secrets {
             .map_err(|error| format!("cannot install {}: {error}", target.display()))
     }
 
-    /// Removes one account's secret, if there is one.
-    pub fn remove(&self, account: &str) -> Result<(), String> {
-        let path = self.path(account);
+    /// Removes one secret, if there is one.
+    pub fn remove(&self, reference: &str) -> Result<(), String> {
+        let path = self.path(reference)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -88,18 +118,18 @@ impl Secrets {
         }
     }
 
-    pub fn google(&self, account: &str) -> Result<GoogleSecret, String> {
-        let value = self.read(account)?;
+    pub fn google(&self, reference: &str) -> Result<GoogleSecret, String> {
+        let value = self.read(reference)?;
         Ok(GoogleSecret {
-            client_id: field(&value, "client_id", account)?,
-            client_secret: field(&value, "client_secret", account)?,
-            refresh_token: field(&value, "refresh_token", account)?,
+            client_id: field(&value, "client_id", reference)?,
+            client_secret: field(&value, "client_secret", reference)?,
+            refresh_token: field(&value, "refresh_token", reference)?,
         })
     }
 
-    pub fn write_google(&self, account: &str, secret: &GoogleSecret) -> Result<(), String> {
+    pub fn write_google(&self, reference: &str, secret: &GoogleSecret) -> Result<(), String> {
         self.write(
-            account,
+            reference,
             &json!({
                 "client_id": secret.client_id,
                 "client_secret": secret.client_secret,
@@ -108,27 +138,27 @@ impl Secrets {
         )
     }
 
-    /// Replaces the refresh token of a Google account, keeping the client credentials.
+    /// Replaces the refresh token of a Google secret, keeping the client credentials.
     pub fn update_google_refresh_token(
         &self,
-        account: &str,
+        reference: &str,
         refresh_token: &str,
     ) -> Result<(), String> {
-        let mut secret = self.google(account)?;
+        let mut secret = self.google(reference)?;
         secret.refresh_token = refresh_token.to_owned();
-        self.write_google(account, &secret)
+        self.write_google(reference, &secret)
     }
 
-    pub fn password(&self, account: &str) -> Result<String, String> {
-        field(&self.read(account)?, "password", account)
+    pub fn password(&self, reference: &str) -> Result<String, String> {
+        field(&self.read(reference)?, "password", reference)
     }
 
-    pub fn write_password(&self, account: &str, password: &str) -> Result<(), String> {
-        self.write(account, &json!({"password": password}))
+    pub fn write_password(&self, reference: &str, password: &str) -> Result<(), String> {
+        self.write(reference, &json!({"password": password}))
     }
 }
 
-fn field(value: &Value, name: &str, account: &str) -> Result<String, String> {
+fn field(value: &Value, name: &str, reference: &str) -> Result<String, String> {
     value
         .get(name)
         .and_then(Value::as_str)
@@ -136,7 +166,7 @@ fn field(value: &Value, name: &str, account: &str) -> Result<String, String> {
         .map(str::to_owned)
         .ok_or_else(|| {
             format!(
-                "the secret for {account} has no usable {name}; run `whatsup account add` again"
+                "the secret at {reference:?} has no usable {name}; run `whatsup account add` again"
             )
         })
 }
@@ -173,12 +203,14 @@ mod tests {
     }
 
     #[test]
-    fn a_google_secret_round_trips_with_the_documented_modes() {
+    fn a_google_secret_round_trips_through_its_reference_with_the_documented_modes() {
         let temp = Temp::new("google");
         let secrets = Secrets::new(&temp.base);
+        let reference = Secrets::reference_for("work");
+        assert_eq!(reference, "file:work.json");
         secrets
             .write_google(
-                "work",
+                &reference,
                 &GoogleSecret {
                     client_id: "id.apps.example.com".to_owned(),
                     client_secret: "client-secret".to_owned(),
@@ -196,13 +228,15 @@ mod tests {
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let secret = secrets.google("work").unwrap();
+        let secret = secrets.google(&reference).unwrap();
         assert_eq!(secret.client_id, "id.apps.example.com");
         assert_eq!(secret.client_secret, "client-secret");
         assert_eq!(secret.refresh_token, "rt-1");
 
-        secrets.update_google_refresh_token("work", "rt-2").unwrap();
-        let secret = secrets.google("work").unwrap();
+        secrets
+            .update_google_refresh_token(&reference, "rt-2")
+            .unwrap();
+        let secret = secrets.google(&reference).unwrap();
         assert_eq!(secret.refresh_token, "rt-2");
         assert_eq!(secret.client_secret, "client-secret");
 
@@ -214,15 +248,60 @@ mod tests {
     fn a_missing_secret_is_a_sentence_and_removal_is_idempotent() {
         let temp = Temp::new("missing");
         let secrets = Secrets::new(&temp.base);
+        let reference = Secrets::reference_for("work");
         assert!(!temp.base.join("secrets").join("work.json").exists());
-        let error = secrets.password("work").unwrap_err();
-        assert!(error.contains("work"), "{error}");
-        secrets.remove("work").unwrap();
-        secrets.write_password("personal", "hunter2").unwrap();
-        let file = temp.base.join("secrets").join("personal.json");
+        let error = secrets.password(&reference).unwrap_err();
+        assert!(error.contains("file:work.json"), "{error}");
+        secrets.remove(&reference).unwrap();
+        secrets.write_password(&reference, "hunter2").unwrap();
+        let file = temp.base.join("secrets").join("work.json");
         assert!(file.exists());
-        assert_eq!(secrets.password("personal").unwrap(), "hunter2");
-        secrets.remove("personal").unwrap();
+        assert_eq!(secrets.password(&reference).unwrap(), "hunter2");
+        secrets.remove(&reference).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn only_plain_file_references_are_accepted() {
+        for good in ["file:work.json", "file:a", "file:work.2026.json"] {
+            assert_eq!(
+                Secrets::file_name(good),
+                Ok(good.trim_start_matches("file:")),
+                "{good}"
+            );
+        }
+        for bad in [
+            "",
+            "work.json",
+            "file:",
+            "file:../escape.json",
+            "file:sub/work.json",
+            "file:/etc/passwd",
+            "file:..",
+            "file:a..b",
+            "FILE:work.json",
+        ] {
+            assert!(
+                Secrets::file_name(bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn every_operation_refuses_an_unusable_reference_before_touching_disk() {
+        let temp = Temp::new("refuse");
+        let secrets = Secrets::new(&temp.base);
+        for bad in ["", "work.json", "file:../work.json", "file:sub/work.json"] {
+            assert!(secrets.read(bad).is_err(), "{bad:?}");
+            assert!(
+                secrets.write(bad, &json!({"password": "x"})).is_err(),
+                "{bad:?}"
+            );
+            assert!(secrets.remove(bad).is_err(), "{bad:?}");
+            assert!(secrets.password(bad).is_err(), "{bad:?}");
+            assert!(secrets.google(bad).is_err(), "{bad:?}");
+        }
+        assert!(!temp.base.join("secrets").exists());
     }
 }

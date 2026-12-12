@@ -24,8 +24,8 @@ const QUERY_PERSONAL: &str =
 const PASSWORD: &str = "hunter2-canary";
 const UID: &str = "add65fb2-ebdb-455b-b346-8c8673064b27";
 
-/// The eight tool names, in the order the server lists them.
-const TOOL_NAMES: [&str; 8] = [
+/// The nine tool names, in the order the server lists them.
+const TOOL_NAMES: [&str; 9] = [
     "status",
     "list_accounts",
     "list_calendars",
@@ -34,6 +34,7 @@ const TOOL_NAMES: [&str; 8] = [
     "get_event",
     "list_changes",
     "sync",
+    "create_event",
 ];
 
 #[test]
@@ -98,6 +99,7 @@ fn the_mcp_session_answers_the_opencode_transcript_and_every_tool() {
             "kind": "caldav",
             "url": fake.base(),
             "username": "kittens@example.com",
+            "rights": {"remote_writes": false},
         }])
     );
     assert!(

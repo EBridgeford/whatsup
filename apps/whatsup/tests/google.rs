@@ -10,7 +10,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 
-use whatsup_core::google::SCOPE;
+use whatsup_core::google::{SCOPE_READ, SCOPE_WRITE};
 use whatsup_core::http::percent_decode;
 use whatsup_core::time::parse_rfc3339;
 use whatsup_store::Reader;
@@ -93,6 +93,10 @@ struct SignIn {
 }
 
 fn start_sign_in(profile: &Path, client: &Path, base: &str) -> SignIn {
+    start_sign_in_as(profile, client, base, "read-only")
+}
+
+fn start_sign_in_as(profile: &Path, client: &Path, base: &str, access: &str) -> SignIn {
     let mut child = Command::new(common::binary())
         .arg("--profile")
         .arg(profile)
@@ -100,6 +104,8 @@ fn start_sign_in(profile: &Path, client: &Path, base: &str) -> SignIn {
         .arg(client)
         .arg("--api-base")
         .arg(base)
+        .arg("--access")
+        .arg(access)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -182,7 +188,7 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
     let parameters = query(&sign_in.url);
     assert_eq!(param(&parameters, "client_id"), "id.apps.example.com");
     assert_eq!(param(&parameters, "response_type"), "code");
-    assert_eq!(param(&parameters, "scope"), SCOPE);
+    assert_eq!(param(&parameters, "scope"), SCOPE_READ);
     assert_eq!(param(&parameters, "access_type"), "offline");
     assert_eq!(param(&parameters, "prompt"), "consent");
     assert_eq!(param(&parameters, "code_challenge_method"), "S256");
@@ -216,7 +222,7 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
 
     let (status, stdout, stderr) = sign_in.finish();
     assert!(status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
-    assert_eq!(stdout, "account=work added kind=google\n");
+    assert_eq!(stdout, "account=work added kind=google access=read-only\n");
     assert_eq!(stderr, "");
 
     // The secret is locked down and holds the refresh token.
@@ -241,7 +247,10 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
     list.success();
     assert_eq!(
         list.stdout,
-        format!("name=work kind=google username= url={}/base\n", fake.base())
+        format!(
+            "name=work kind=google access=read-only username= url={}/base\n",
+            fake.base()
+        )
     );
 
     // The exchange carried the authorization code and the PKCE verifier.
@@ -444,4 +453,92 @@ fn a_dead_refresh_token_fails_the_sync_and_is_recorded() {
         states[0].message
     );
     assert_eq!(states[0].at, common::now_epoch());
+}
+
+#[test]
+fn modify_access_asks_for_the_write_scope_and_stores_it() {
+    let temp = common::Temp::new("google", "modify");
+    let fake = common::Fake::start();
+    register_google(&fake);
+    register_token(
+        &fake,
+        200,
+        &format!(
+            r#"{{"access_token":"at-1","expires_in":3599,"refresh_token":"rt-1","scope":"{SCOPE_WRITE}"}}"#
+        ),
+    );
+    let client = client_file(&temp);
+
+    let sign_in = start_sign_in_as(
+        &temp.profile(),
+        &client,
+        &format!("{}/base", fake.base()),
+        "modify",
+    );
+    let parameters = query(&sign_in.url);
+    assert_eq!(param(&parameters, "scope"), SCOPE_WRITE);
+    let redirect_uri = param(&parameters, "redirect_uri").to_owned();
+    let state = param(&parameters, "state").to_owned();
+    let page = callback(&redirect_uri, &format!("state={state}&code=test-code"));
+    assert!(page.contains("whatsup is signed in"), "{page}");
+
+    let (status, stdout, stderr) = sign_in.finish();
+    assert!(status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout, "account=work added kind=google access=modify\n");
+
+    let list = common::run(&temp.profile(), None, &["account", "list"]);
+    list.success();
+    assert_eq!(
+        list.stdout,
+        format!(
+            "name=work kind=google access=modify username= url={}/base\n",
+            fake.base()
+        )
+    );
+    let accounts = std::fs::read_to_string(temp.profile().join("accounts.json")).unwrap();
+    assert!(accounts.contains("\"access\": \"modify\""), "{accounts}");
+}
+
+#[test]
+fn a_token_answer_granting_less_than_asked_stores_nothing() {
+    let temp = common::Temp::new("google", "short-scope");
+    let fake = common::Fake::start();
+    register_google(&fake);
+    register_token(
+        &fake,
+        200,
+        &format!(
+            r#"{{"access_token":"at-1","expires_in":3599,"refresh_token":"rt-1","scope":"{SCOPE_READ}"}}"#
+        ),
+    );
+    let client = client_file(&temp);
+
+    let sign_in = start_sign_in_as(
+        &temp.profile(),
+        &client,
+        &format!("{}/base", fake.base()),
+        "modify",
+    );
+    let parameters = query(&sign_in.url);
+    assert_eq!(param(&parameters, "scope"), SCOPE_WRITE);
+    let redirect_uri = param(&parameters, "redirect_uri").to_owned();
+    let state = param(&parameters, "state").to_owned();
+    let page = callback(&redirect_uri, &format!("state={state}&code=test-code"));
+    assert!(page.contains("whatsup is signed in"), "{page}");
+
+    let (status, stdout, stderr) = sign_in.finish();
+    assert!(!status.success(), "stdout:\n{stdout}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("whatsup: "), "{stderr}");
+    assert!(
+        stderr.contains("https://www.googleapis.com/auth/calendar.events"),
+        "the refusal names what was not granted: {stderr}"
+    );
+    assert!(stderr.contains("nothing was stored"), "{stderr}");
+
+    assert!(!temp.profile().join("secrets").join("work.json").exists());
+    assert!(!temp.profile().join("accounts.json").exists());
+    let list = common::run(&temp.profile(), None, &["account", "list"]);
+    list.success();
+    assert_eq!(list.stdout, "");
 }

@@ -19,7 +19,10 @@ fn adding_a_caldav_account_locks_down_the_secret_and_list_never_prints_it() {
         PASSWORD,
     );
     add.success();
-    assert_eq!(add.stdout, "account=personal added kind=caldav\n");
+    assert_eq!(
+        add.stdout,
+        "account=personal added kind=caldav access=read-only\n"
+    );
 
     let dir = temp.profile().join("secrets");
     assert_eq!(
@@ -39,7 +42,7 @@ fn adding_a_caldav_account_locks_down_the_secret_and_list_never_prints_it() {
     list.success();
     assert_eq!(
         list.stdout,
-        "name=personal kind=caldav username=kittens@example.com url=http://127.0.0.1:9/dav\n"
+        "name=personal kind=caldav access=read-only username=kittens@example.com url=http://127.0.0.1:9/dav\n"
     );
     assert!(!list.stdout.contains(PASSWORD), "{}", list.stdout);
     assert!(!list.stderr.contains(PASSWORD), "{}", list.stderr);
@@ -57,8 +60,8 @@ fn adding_a_caldav_account_locks_down_the_secret_and_list_never_prints_it() {
     list.success();
     assert_eq!(
         list.stdout,
-        "name=archive kind=caldav username=kittens@example.com url=https://dav.example.com\n\
-         name=personal kind=caldav username=kittens@example.com url=http://127.0.0.1:9/dav\n"
+        "name=archive kind=caldav access=read-only username=kittens@example.com url=https://dav.example.com\n\
+         name=personal kind=caldav access=read-only username=kittens@example.com url=http://127.0.0.1:9/dav\n"
     );
     assert!(!list.stdout.contains("second-secret"), "{}", list.stdout);
 }
@@ -232,10 +235,16 @@ fn help_and_version_are_pure_data_on_stdout() {
 
     let version = common::run(&temp.profile(), None, &["--version"]);
     version.success();
+    let rev = option_env!("WHATSUP_REV").unwrap_or("unknown");
     assert_eq!(
         version.stdout,
-        format!("whatsup {}\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "whatsup {} rev={rev} schema={}\n",
+            env!("CARGO_PKG_VERSION"),
+            whatsup_store::SCHEMA
+        )
     );
+    assert_eq!(version.stderr, "");
 
     let unknown = common::run(&temp.profile(), None, &["calendar"]);
     unknown.failed();
@@ -245,4 +254,197 @@ fn help_and_version_are_pure_data_on_stdout() {
         "{}",
         unknown.stderr
     );
+}
+
+const QUERY_DEFAULT: &str =
+    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_default.xml");
+const QUERY_PERSONAL: &str =
+    include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_personal.xml");
+
+#[test]
+fn re_adding_an_account_replaces_it_and_its_access() {
+    let temp = common::Temp::new("accounts", "replace");
+    common::add_caldav(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "first-secret",
+    )
+    .success();
+    let accounts = std::fs::read_to_string(temp.profile().join("accounts.json")).unwrap();
+    assert!(accounts.contains("\"access\": \"read-only\""), "{accounts}");
+
+    let again = common::add_caldav_with_access(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "second-secret",
+        "modify",
+    );
+    again.success();
+    assert_eq!(
+        again.stdout,
+        "account=personal added kind=caldav access=modify\n"
+    );
+
+    let list = common::run(&temp.profile(), None, &["account", "list"]);
+    list.success();
+    assert_eq!(
+        list.stdout,
+        "name=personal kind=caldav access=modify username=me@example.com url=https://dav.example.com\n"
+    );
+    // One account, one secret, and the second password.
+    let accounts: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(temp.profile().join("accounts.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 1);
+    let secret =
+        std::fs::read_to_string(temp.profile().join("secrets").join("personal.json")).unwrap();
+    assert!(secret.contains("second-secret"), "{secret}");
+    assert!(!secret.contains("first-secret"), "{secret}");
+}
+
+#[test]
+fn the_accounts_file_holds_a_reference_and_never_a_secret() {
+    let temp = common::Temp::new("accounts", "file");
+    common::add_caldav(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "hunter2-canary",
+    )
+    .success();
+    let file = temp.profile().join("accounts.json");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let accounts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        accounts["accounts"][0]["secret"],
+        serde_json::json!("file:personal.json")
+    );
+    for field in ["name", "kind", "url", "username", "access", "secret"] {
+        assert!(
+            accounts["accounts"][0].get(field).is_some(),
+            "the account has no {field}: {accounts}"
+        );
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("hunter2-canary"), "{text}");
+}
+
+#[test]
+fn a_replaced_reference_takes_its_old_secret_with_it() {
+    let temp = common::Temp::new("accounts", "old-secret");
+    std::fs::create_dir_all(temp.profile().join("secrets")).unwrap();
+    let old_secret = temp.profile().join("secrets").join("old-secret.json");
+    std::fs::write(&old_secret, "{\"password\": \"old\"}\n").unwrap();
+    std::fs::write(
+        temp.profile().join("accounts.json"),
+        r#"{"accounts":[{"name":"personal","kind":"caldav","url":"https://dav.example.com","username":"me@example.com","access":"read-only","secret":"file:old-secret.json"}]}"#,
+    )
+    .unwrap();
+
+    common::add_caldav(
+        &temp,
+        "personal",
+        "https://dav.example.com/",
+        "me@example.com",
+        "new-secret",
+    )
+    .success();
+    assert!(!old_secret.exists(), "the replaced secret is still there");
+    assert!(
+        temp.profile()
+            .join("secrets")
+            .join("personal.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_broken_accounts_file_is_one_sentence_naming_the_file() {
+    let temp = common::Temp::new("accounts", "broken");
+    std::fs::create_dir_all(temp.profile()).unwrap();
+    for (text, needle) in [
+        ("not json", "not valid JSON"),
+        (r#"{"accounts": [{"name": "a"}]}"#, "kind"),
+        (
+            r#"{"accounts":[{"name":"a","kind":"fastmail","url":"","username":"","access":"read-only","secret":"file:a.json"}]}"#,
+            "unknown kind",
+        ),
+        (
+            r#"{"accounts":[{"name":"a","kind":"caldav","url":"","username":"","access":"write","secret":"file:a.json"}]}"#,
+            "unknown access",
+        ),
+        (
+            r#"{"accounts":[{"name":"a","kind":"caldav","url":"","username":"","access":"read-only","secret":"file:a.json"},{"name":"a","kind":"caldav","url":"","username":"","access":"read-only","secret":"file:a.json"}]}"#,
+            "two accounts",
+        ),
+    ] {
+        std::fs::write(temp.profile().join("accounts.json"), text).unwrap();
+        let list = common::run(&temp.profile(), None, &["account", "list"]);
+        list.failed();
+        assert!(list.stdout.is_empty(), "{}", list.stdout);
+        assert_eq!(list.stderr.lines().count(), 1, "{}", list.stderr);
+        assert!(list.stderr.contains("accounts.json"), "{}", list.stderr);
+        assert!(list.stderr.contains(needle), "{}: {}", needle, list.stderr);
+    }
+}
+
+#[test]
+fn deleting_the_database_keeps_accounts_access_and_secrets_and_sync_refills_the_cache() {
+    let temp = common::Temp::new("accounts", "recreated-db");
+    let fake = common::Fake::start();
+    common::register_caldav(&fake, QUERY_DEFAULT, QUERY_PERSONAL);
+    common::add_caldav_with_access(
+        &temp,
+        "example",
+        &fake.base(),
+        "kittens@example.com",
+        "hunter2",
+        "modify",
+    )
+    .success();
+
+    let first = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
+    first.success();
+    assert!(first.stdout.contains("events=6"), "{}", first.stdout);
+    let database = temp.profile().join("whatsup.sqlite");
+    assert!(database.is_file());
+    std::fs::remove_file(&database).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let companion = temp.profile().join(format!("whatsup.sqlite{suffix}"));
+        match std::fs::remove_file(&companion) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot remove {}: {error}", companion.display()),
+        }
+    }
+
+    let list = common::run(&temp.profile(), None, &["account", "list"]);
+    list.success();
+    assert_eq!(
+        list.stdout,
+        format!(
+            "name=example kind=caldav access=modify username=kittens@example.com url={}\n",
+            fake.base()
+        )
+    );
+    assert!(
+        temp.profile()
+            .join("secrets")
+            .join("example.json")
+            .is_file()
+    );
+
+    let again = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
+    again.success();
+    assert!(again.stdout.contains("upserted=6"), "{}", again.stdout);
 }

@@ -33,7 +33,10 @@ fn caldav_sync_mirrors_the_server_and_reconciles_deleted_events() {
         PASSWORD,
     );
     add.success();
-    assert_eq!(add.stdout, "account=example added kind=caldav\n");
+    assert_eq!(
+        add.stdout,
+        "account=example added kind=caldav access=read-only\n"
+    );
 
     let secret = temp.profile().join("secrets").join("example.json");
     let text = std::fs::read_to_string(&secret).unwrap();

@@ -4,6 +4,7 @@
 
 mod account;
 mod cli;
+mod clients;
 mod clock;
 mod mcp;
 mod net;
@@ -43,21 +44,27 @@ fn run() -> Result<u8> {
             Ok(0)
         }
         Command::Version => {
-            println!("whatsup {}", cli::VERSION);
+            println!("{}", cli::version_line());
             Ok(0)
         }
         Command::AccountAddGoogle {
             name,
             client_file,
             api_base,
+            access,
         } => {
             let profile = profile_dir(invocation.profile)?;
-            account::add_google(&profile, &name, Path::new(&client_file), api_base)?;
+            account::add_google(&profile, &name, Path::new(&client_file), api_base, access)?;
             Ok(0)
         }
-        Command::AccountAddCaldav { name, user, url } => {
+        Command::AccountAddCaldav {
+            name,
+            user,
+            url,
+            access,
+        } => {
             let profile = profile_dir(invocation.profile)?;
-            account::add_caldav(&profile, &name, &user, &url)?;
+            account::add_caldav(&profile, &name, &user, &url, access)?;
             Ok(0)
         }
         Command::AccountList => {
@@ -70,6 +77,21 @@ fn run() -> Result<u8> {
             account::remove(&profile, &name, clock.now())?;
             Ok(0)
         }
+        Command::AgentsList => {
+            let profile = profile_dir(invocation.profile)?;
+            clients::list(&profile)?;
+            Ok(0)
+        }
+        Command::AgentsAllow { client } => {
+            let profile = profile_dir(invocation.profile)?;
+            clients::allow(&profile, &client)?;
+            Ok(0)
+        }
+        Command::AgentsRevoke { client } => {
+            let profile = profile_dir(invocation.profile)?;
+            clients::revoke(&profile, &client)?;
+            Ok(0)
+        }
         Command::Sync { days, account } => {
             let profile = profile_dir(invocation.profile)?;
             let now = clock.now();
@@ -78,6 +100,7 @@ fn run() -> Result<u8> {
             let outcomes = sync::sync_all(
                 &mut store,
                 &secrets,
+                &profile,
                 now,
                 sync::window(now, days),
                 account.as_deref(),
@@ -85,12 +108,18 @@ fn run() -> Result<u8> {
             sync::print(&outcomes);
             Ok(u8::from(outcomes.iter().any(|outcome| !outcome.ok)))
         }
-        Command::Mcp => {
+        Command::Mcp { client } => {
             let profile = profile_dir(invocation.profile)?;
             let zone = LocalZone::system()?;
             let store = Store::open(&profile)?;
-            let shell =
-                mcp::Shell::new(store, profile.clone(), clock, zone, Secrets::new(&profile));
+            let shell = mcp::Shell::new(
+                store,
+                profile.clone(),
+                clock,
+                zone,
+                Secrets::new(&profile),
+                client,
+            );
             mcp::serve(shell)
         }
     }
