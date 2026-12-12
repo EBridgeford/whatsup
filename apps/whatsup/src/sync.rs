@@ -1,0 +1,249 @@
+//! Syncing every account into the cache and saying how it went.
+
+use serde_json::{Value, json};
+use whatsup_core::event::{Fetched, Window};
+use whatsup_core::google::{self, GoogleEndpoints, GoogleSync};
+use whatsup_core::http::{self, SourceError};
+use whatsup_core::sync as core_sync;
+use whatsup_store::{Account, AccountKind, Store, SyncState};
+
+use crate::clock::Zones;
+use crate::net;
+use crate::secrets::Secrets;
+
+/// How much of the past every sync looks at.
+const PAST: i64 = 86_400;
+
+/// How far back `prune` forgets.
+const PRUNE_AFTER: i64 = 30 * 86_400;
+
+/// What one account's sync did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub account: String,
+    pub ok: bool,
+    pub events: i64,
+    pub upserted: i64,
+    pub deleted: i64,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// The window `sync` and the MCP `sync` tool cover: [now - 1 day, now + days days).
+pub fn window(now: i64, days: i64) -> Window {
+    Window {
+        start: now.saturating_sub(PAST),
+        end: now.saturating_add(days.saturating_mul(86_400)),
+    }
+}
+
+/// Syncs every stored account and prunes what is older than thirty days.
+pub fn sync_all(
+    store: &mut Store,
+    secrets: &Secrets,
+    now: i64,
+    window: Window,
+) -> std::result::Result<Vec<Outcome>, Box<dyn std::error::Error>> {
+    let accounts = store.accounts()?;
+    let mut outcomes = Vec::with_capacity(accounts.len());
+    for account in &accounts {
+        outcomes.push(sync_account(store, secrets, account, window, now));
+    }
+    store.prune(now.saturating_sub(PRUNE_AFTER))?;
+    Ok(outcomes)
+}
+
+/// One line per account on stdout, its warnings and failure on stderr.
+pub fn print(outcomes: &[Outcome]) {
+    for outcome in outcomes {
+        println!("{}", summary_line(outcome));
+        for warning in &outcome.warnings {
+            eprintln!("whatsup: {}: {warning}", outcome.account);
+        }
+        if let Some(error) = &outcome.error {
+            eprintln!("whatsup: {}: {error}", outcome.account);
+        }
+    }
+}
+
+/// `account=NAME ok=true events=N upserted=A deleted=B warnings=W`.
+pub fn summary_line(outcome: &Outcome) -> String {
+    format!(
+        "account={} ok={} events={} upserted={} deleted={} warnings={}",
+        outcome.account,
+        outcome.ok,
+        outcome.events,
+        outcome.upserted,
+        outcome.deleted,
+        outcome.warnings.len()
+    )
+}
+
+/// The MCP `sync` tool's structured answer.
+pub fn results_json(outcomes: &[Outcome]) -> Value {
+    let accounts: Vec<Value> = outcomes
+        .iter()
+        .map(|outcome| {
+            let mut entry = json!({
+                "account": outcome.account,
+                "ok": outcome.ok,
+                "events": outcome.events,
+                "upserted": outcome.upserted,
+                "deleted": outcome.deleted,
+                "warnings": outcome.warnings,
+            });
+            if let Some(error) = &outcome.error
+                && let Value::Object(fields) = &mut entry
+            {
+                fields.insert("error".to_owned(), Value::String(error.clone()));
+            }
+            entry
+        })
+        .collect();
+    json!({"accounts": accounts})
+}
+
+/// One account: fetch, reconcile, write. A failure is recorded and reported, never fatal
+/// to the accounts after it.
+fn sync_account(
+    store: &mut Store,
+    secrets: &Secrets,
+    account: &Account,
+    window: Window,
+    now: i64,
+) -> Outcome {
+    let fetched = match fetch(secrets, account, window) {
+        Ok(fetched) => fetched,
+        Err(sentence) => return failure(store, account, now, sentence),
+    };
+    let plan = match store.all_events() {
+        Ok(stored) => core_sync::reconcile(&stored, &fetched, &account.name, window),
+        Err(error) => {
+            return failure(
+                store,
+                account,
+                now,
+                format!("the local cache is unreadable: {error}"),
+            );
+        }
+    };
+    let state = SyncState {
+        account: account.name.clone(),
+        at: now,
+        ok: true,
+        message: fetched.warnings.join("; "),
+        events: fetched.events.len() as i64,
+    };
+    let outcome = Outcome {
+        account: account.name.clone(),
+        ok: true,
+        events: state.events,
+        upserted: plan.upsert.len() as i64,
+        deleted: plan.delete.len() as i64,
+        warnings: fetched.warnings.clone(),
+        error: None,
+    };
+    match store.apply_sync(&account.name, &fetched.calendars, &plan, &state) {
+        Ok(()) => outcome,
+        Err(error) => failure(
+            store,
+            account,
+            now,
+            format!("the local cache could not be written: {error}"),
+        ),
+    }
+}
+
+/// Records a failed attempt so `status` can report it.
+fn failure(store: &mut Store, account: &Account, now: i64, sentence: String) -> Outcome {
+    let state = SyncState {
+        account: account.name.clone(),
+        at: now,
+        ok: false,
+        message: sentence.clone(),
+        events: 0,
+    };
+    let error = match store.record_sync(&state) {
+        Ok(()) => sentence,
+        Err(record) => format!("{sentence}; and the failure could not be recorded: {record}"),
+    };
+    Outcome {
+        account: account.name.clone(),
+        ok: false,
+        events: 0,
+        upserted: 0,
+        deleted: 0,
+        warnings: Vec::new(),
+        error: Some(error),
+    }
+}
+
+/// Fetches one account over `window`, signing in first where that is needed.
+fn fetch(
+    secrets: &Secrets,
+    account: &Account,
+    window: Window,
+) -> std::result::Result<Fetched, String> {
+    match account.kind {
+        AccountKind::Google => fetch_google(secrets, account, window),
+        AccountKind::Caldav => fetch_caldav(secrets, account, window),
+    }
+}
+
+/// The three Google URLs for a stored account.
+pub fn google_endpoints(account: &Account) -> GoogleEndpoints {
+    if account.url.is_empty() {
+        GoogleEndpoints::default()
+    } else {
+        GoogleEndpoints {
+            auth: format!("{}/auth", account.url),
+            token: format!("{}/token", account.url),
+            api: format!("{}/calendar/v3", account.url),
+        }
+    }
+}
+
+fn fetch_google(
+    secrets: &Secrets,
+    account: &Account,
+    window: Window,
+) -> std::result::Result<Fetched, String> {
+    let secret = secrets.google(&account.name)?;
+    let endpoints = google_endpoints(account);
+    let request = google::refresh_request(
+        &endpoints,
+        &secret.client_id,
+        &secret.client_secret,
+        &secret.refresh_token,
+    );
+    let response = net::send(request).map_err(|error| error.to_string())?;
+    let token = google::parse_token_response(&response).map_err(|error| match error {
+        SourceError::Auth(detail) => format!(
+            "{detail}; run `whatsup account add google {} --client-file FILE` again",
+            account.name
+        ),
+        other => other.to_string(),
+    })?;
+    if let Some(refresh_token) = token.refresh_token {
+        secrets.update_google_refresh_token(&account.name, &refresh_token)?;
+    }
+    let mut machine = GoogleSync::new(endpoints, &account.name, &token.access_token, window);
+    http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
+}
+
+fn fetch_caldav(
+    secrets: &Secrets,
+    account: &Account,
+    window: Window,
+) -> std::result::Result<Fetched, String> {
+    let password = secrets.password(&account.name)?;
+    let mut machine = whatsup_core::caldav::CaldavSync::new(
+        &account.url,
+        &account.name,
+        &account.username,
+        &password,
+        window,
+        Box::new(Zones),
+    );
+    http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
+}

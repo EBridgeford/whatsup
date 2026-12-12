@@ -707,6 +707,7 @@ dependencies = [
 name = "whatsup"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "getrandom 0.4.4",
  "jiff",
  "serde_json",
