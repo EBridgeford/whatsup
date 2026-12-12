@@ -1,12 +1,13 @@
 //! Syncing every account into the cache and saying how it went.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use whatsup_core::event::{Fetched, Window};
 use whatsup_core::feed::RETAIN_SECONDS;
 use whatsup_core::google::{self, GoogleEndpoints, GoogleSync};
-use whatsup_core::http::{self, SourceError};
+use whatsup_core::http::{self, HttpRequest, HttpResponse, SourceError};
 use whatsup_core::sync as core_sync;
 use whatsup_store::{Account, AccountKind, Store, SyncState};
 
@@ -20,6 +21,60 @@ const PAST: i64 = 86_400;
 
 /// How far back `prune` forgets events.
 const PRUNE_AFTER: i64 = 30 * 86_400;
+
+/// The wall-clock limit on one account's fetch: its token refresh plus every request its
+/// protocol machine makes. One request is capped at 30 s, but a hostile server can keep a
+/// machine asking for up to 10,000 of them, so without this one account could hold the shell
+/// for days.
+const SYNC_LIMIT: Duration = Duration::from_secs(300);
+
+/// The sentence a fetch stopped by [`SYNC_LIMIT`] fails with.
+///
+/// The minutes come from the limit itself, so the wording and the value cannot drift apart.
+fn limit_sentence(limit: Duration) -> String {
+    format!(
+        "this account's sync was stopped after {} minutes; nothing in the cache was changed",
+        limit.as_secs() / 60
+    )
+}
+
+/// When one account's fetch must stop: the instant it started plus [`SYNC_LIMIT`].
+struct Deadline {
+    started: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    /// A deadline `limit` after `started`.
+    fn new(started: Instant, limit: Duration) -> Deadline {
+        Deadline { started, limit }
+    }
+
+    /// `Ok` strictly before the limit, the limit sentence at or after it.
+    fn check(&self, now: Instant) -> Result<(), SourceError> {
+        if now.saturating_duration_since(self.started) < self.limit {
+            Ok(())
+        } else {
+            Err(SourceError::Limit(limit_sentence(self.limit)))
+        }
+    }
+}
+
+/// `send`, refusing to hand a request over once `deadline` has passed according to `clock`.
+///
+/// Every request of one account's fetch goes through the sender this returns, so the check
+/// happens before each one is sent, and a refused send is the error `http::drive` propagates
+/// out of the whole fetch.
+fn limited(
+    deadline: Deadline,
+    mut clock: impl FnMut() -> Instant,
+    mut send: impl FnMut(HttpRequest) -> Result<HttpResponse, SourceError>,
+) -> impl FnMut(HttpRequest) -> Result<HttpResponse, SourceError> {
+    move |request| {
+        deadline.check(clock())?;
+        send(request)
+    }
+}
 
 /// What one account's sync did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +223,22 @@ fn sync_account(
     window: Window,
     now: i64,
 ) -> Outcome {
-    let fetched = match fetch(secrets, account, window) {
+    let fetched = fetch(secrets, account, window);
+    apply_fetch(store, account, window, now, fetched)
+}
+
+/// Reconciles and writes what [`fetch`] returned.
+///
+/// A fetch that failed — a stopped one included — reaches [`failure`] and its sentence only:
+/// nothing it might have read part-way is applied, so no stored event is deleted.
+fn apply_fetch(
+    store: &mut Store,
+    account: &Account,
+    window: Window,
+    now: i64,
+    fetched: std::result::Result<Fetched, String>,
+) -> Outcome {
+    let fetched = match fetched {
         Ok(fetched) => fetched,
         Err(sentence) => return failure(store, account, now, sentence),
     };
@@ -268,6 +338,17 @@ pub fn google_access_token(
     secrets: &Secrets,
     account: &Account,
 ) -> std::result::Result<String, String> {
+    renew_google_token(secrets, account, &mut |request| net::send(request))
+}
+
+/// The token refresh over `send`, which may already be `limited`: sync shares one deadline
+/// between the refresh and every request of the machine, event creation has no deadline and
+/// sends one request.
+fn renew_google_token(
+    secrets: &Secrets,
+    account: &Account,
+    send: &mut dyn FnMut(HttpRequest) -> Result<HttpResponse, SourceError>,
+) -> std::result::Result<String, String> {
     let secret = secrets.google(&account.secret)?;
     let endpoints = google_endpoints(account);
     let request = google::refresh_request(
@@ -276,7 +357,7 @@ pub fn google_access_token(
         &secret.client_secret,
         &secret.refresh_token,
     );
-    let response = net::send(request).map_err(|error| error.to_string())?;
+    let response = send(request).map_err(|error| error.to_string())?;
     let token = google::parse_token_response(&response).map_err(|error| match error {
         SourceError::Auth(detail) => format!(
             "{detail}; run `whatsup account add google {} --client-file FILE` again",
@@ -295,10 +376,15 @@ fn fetch_google(
     account: &Account,
     window: Window,
 ) -> std::result::Result<Fetched, String> {
-    let access_token = google_access_token(secrets, account)?;
+    let mut send = limited(
+        Deadline::new(Instant::now(), SYNC_LIMIT),
+        Instant::now,
+        net::send,
+    );
+    let access_token = renew_google_token(secrets, account, &mut send)?;
     let endpoints = google_endpoints(account);
     let mut machine = GoogleSync::new(endpoints, &account.name, &access_token, window);
-    http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
+    http::drive(&mut machine, &mut send).map_err(|error| error.to_string())
 }
 
 fn fetch_caldav(
@@ -315,14 +401,273 @@ fn fetch_caldav(
         window,
         Box::new(Zones),
     );
-    http::drive(&mut machine, &mut |request| net::send(request)).map_err(|error| error.to_string())
+    let mut send = limited(
+        Deadline::new(Instant::now(), SYNC_LIMIT),
+        Instant::now,
+        net::send,
+    );
+    http::drive(&mut machine, &mut send).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::terminal_text;
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use whatsup_core::event::{Calendar, Event, EventKey, Response, Status};
+    use whatsup_core::http::{self, HttpRequest, HttpResponse, Machine, SourceError, Step};
+    use whatsup_core::sync::SyncPlan;
+    use whatsup_store::{Access, Account, AccountKind, Store};
+
+    use super::{
+        Deadline, SYNC_LIMIT, apply_fetch, limit_sentence, limited, terminal_text, window,
+    };
+
+    /// The exact sentence a stopped fetch fails with, pinned so it cannot drift.
+    const LIMIT_SENTENCE: &str =
+        "this account's sync was stopped after 5 minutes; nothing in the cache was changed";
+
+    /// A throwaway profile directory, removed when the test ends.
+    struct TempProfile {
+        base: PathBuf,
+    }
+
+    impl TempProfile {
+        fn new(test: &str) -> TempProfile {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let base = std::env::temp_dir().join(format!(
+                "whatsup-sync-{test}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            TempProfile { base }
+        }
+
+        fn path(&self) -> &Path {
+            &self.base
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.base));
+        }
+    }
+
+    /// A read-only Google account named `me@example.com`.
+    fn account() -> Account {
+        Account {
+            name: "me@example.com".to_owned(),
+            kind: AccountKind::Google,
+            url: String::new(),
+            username: "me".to_owned(),
+            access: Access::ReadOnly,
+            secret: "file:me.json".to_owned(),
+        }
+    }
+
+    /// A minimal confirmed event in calendar `work` of `account`.
+    fn event(id: &str) -> Event {
+        Event {
+            key: EventKey {
+                account: account().name,
+                calendar: "work".to_owned(),
+                id: id.to_owned(),
+            },
+            uid: format!("{id}@example.com"),
+            title: format!("Event {id}"),
+            location: String::new(),
+            description: String::new(),
+            start: 1_000,
+            end: 2_000,
+            all_day: false,
+            status: Status::Confirmed,
+            response: Response::Accepted,
+            busy: true,
+            url: String::new(),
+        }
+    }
+
+    /// A plain `200` answer.
+    fn response(status: u16) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// A machine that asks for one more request forever, like the core's `Greedy`.
+    struct Greedy;
+
+    impl Machine for Greedy {
+        type Output = ();
+
+        fn step(&mut self, _input: Option<HttpResponse>) -> Step<()> {
+            Step::Send(HttpRequest {
+                method: "GET".to_owned(),
+                url: "https://example.test/".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    /// A clock that reports `started + 30 s * (calls so far)` and advances a request at a time.
+    fn thirty_second_clock(started: Instant) -> impl FnMut() -> Instant {
+        let elapsed = Cell::new(0u64);
+        move || {
+            let now = started + Duration::from_secs(elapsed.get());
+            elapsed.set(elapsed.get() + 30);
+            now
+        }
+    }
+
+    #[test]
+    fn the_limit_sentence_names_the_limit_in_minutes() {
+        assert_eq!(limit_sentence(SYNC_LIMIT), LIMIT_SENTENCE);
+        assert_eq!(SYNC_LIMIT.as_secs() / 60, 5, "{SYNC_LIMIT:?}");
+    }
+
+    #[test]
+    fn the_deadline_holds_strictly_before_the_limit_and_fails_at_it() {
+        let started = Instant::now();
+        let deadline = Deadline::new(started, SYNC_LIMIT);
+        assert_eq!(deadline.check(started), Ok(()));
+        assert_eq!(
+            deadline.check(started + SYNC_LIMIT - Duration::from_nanos(1)),
+            Ok(())
+        );
+        assert_eq!(
+            deadline.check(started + SYNC_LIMIT),
+            Err(SourceError::Limit(LIMIT_SENTENCE.to_owned()))
+        );
+        assert_eq!(
+            deadline.check(started + SYNC_LIMIT + Duration::from_secs(60)),
+            Err(SourceError::Limit(LIMIT_SENTENCE.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_fetch_stops_after_five_minutes_however_many_requests_it_asks_for() {
+        let started = Instant::now();
+        let sent = Cell::new(0usize);
+        let mut send = limited(
+            Deadline::new(started, SYNC_LIMIT),
+            thirty_second_clock(started),
+            |_request| {
+                sent.set(sent.get() + 1);
+                Ok(response(200))
+            },
+        );
+        let mut machine = Greedy;
+        let out = http::drive(&mut machine, &mut send);
+        assert_eq!(out, Err(SourceError::Limit(LIMIT_SENTENCE.to_owned())));
+        // Sent at 0 s through 270 s; the request that would go at 300 s is refused.
+        assert_eq!(sent.get(), 10);
+    }
+
+    #[test]
+    fn a_request_before_the_limit_goes_through_unchanged() {
+        let started = Instant::now();
+        let request = HttpRequest {
+            method: "POST".to_owned(),
+            url: "https://example.test/calendars/work".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: b"{\"title\":\"Lunch\"}".to_vec(),
+        };
+        let answer = response(201);
+        let mut seen = Vec::new();
+        {
+            let mut send = limited(
+                Deadline::new(started, SYNC_LIMIT),
+                || started,
+                |sent_request| {
+                    seen.push(sent_request);
+                    Ok(answer.clone())
+                },
+            );
+            assert_eq!(send(request.clone()), Ok(answer.clone()));
+        }
+        assert_eq!(seen, vec![request]);
+    }
+
+    #[test]
+    fn a_stopped_sync_keeps_every_stored_event_and_records_the_sentence() {
+        let tmp = TempProfile::new("limit-store");
+        let mut store = Store::open(tmp.path()).unwrap();
+        let me = account();
+        let calendar = Calendar {
+            id: "work".to_owned(),
+            name: "Work".to_owned(),
+        };
+        let first = event("1");
+        let second = event("2");
+        store
+            .apply_sync(
+                &me.name,
+                std::slice::from_ref(&calendar),
+                &SyncPlan {
+                    upsert: vec![first.clone(), second.clone()],
+                    delete: Vec::new(),
+                },
+                &whatsup_store::SyncState {
+                    account: me.name.clone(),
+                    at: 1_000,
+                    ok: true,
+                    message: String::new(),
+                    events: 2,
+                },
+            )
+            .unwrap();
+
+        // The failure a real fetch reaches: a machine asking forever, refused at the limit.
+        let started = Instant::now();
+        let mut send = limited(
+            Deadline::new(started, SYNC_LIMIT),
+            thirty_second_clock(started),
+            |_request| Ok(response(200)),
+        );
+        let mut machine = Greedy;
+        let Err(error) = http::drive(&mut machine, &mut send) else {
+            panic!("the greedy machine must be stopped by the deadline");
+        };
+        let sentence = error.to_string();
+        assert_eq!(sentence, format!("limit: {LIMIT_SENTENCE}"));
+
+        let outcome = apply_fetch(
+            &mut store,
+            &me,
+            window(2_000, 7),
+            2_000,
+            Err(sentence.clone()),
+        );
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error.as_deref(), Some(sentence.as_str()));
+        assert_eq!(outcome.upserted, 0);
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(
+            store.all_events().unwrap(),
+            vec![first, second],
+            "a stopped fetch deletes nothing it has stored"
+        );
+        assert_eq!(
+            store.sync_states().unwrap(),
+            vec![whatsup_store::SyncState {
+                account: me.name.clone(),
+                at: 2_000,
+                ok: false,
+                message: sentence,
+                events: 0,
+            }]
+        );
+    }
 
     #[test]
     fn newlines_and_tabs_become_one_space() {
