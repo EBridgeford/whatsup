@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/calendars/user/kittens@example.com/Default/e7c1a0d4-1111-2222-3333-444455556666.ics</D:href>
+    <D:propstat>
+      <D:prop><C:calendar-data/></D:prop>
+      <D:status>HTTP/1.1 422 Unprocessable Content</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>

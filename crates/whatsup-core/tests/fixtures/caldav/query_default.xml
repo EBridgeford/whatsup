@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/calendars/user/kittens@example.com/Default/add65fb2-ebdb-455b-b346-8c8673064b27.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"3f1c9a7e0b2d4c58a1e6f0d9b7c4a2e1"</D:getetag>
+        <C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//CyrusIMAP.org/Cyrus//EN
+BEGIN:VEVENT
+UID:add65fb2-ebdb-455b-b346-8c8673064b27
+DTSTAMP:20261210T120000Z
+DTSTART:20261215T200000Z
+DTEND:20261215T210000Z
+SUMMARY:Weekly sync
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+END:VEVENT
+BEGIN:VEVENT
+UID:add65fb2-ebdb-455b-b346-8c8673064b27
+DTSTAMP:20261210T120000Z
+DTSTART:20261216T200000Z
+DTEND:20261216T210000Z
+RECURRENCE-ID:20261216T200000Z
+SUMMARY:Weekly sync
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+END:VEVENT
+BEGIN:VEVENT
+UID:add65fb2-ebdb-455b-b346-8c8673064b27
+DTSTAMP:20261210T120000Z
+DTSTART:20261217T213000Z
+DTEND:20261217T223000Z
+RECURRENCE-ID:20261217T200000Z
+SUMMARY:Weekly sync (moved)
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+END:VEVENT
+BEGIN:VEVENT
+UID:add65fb2-ebdb-455b-b346-8c8673064b27
+DTSTAMP:20261210T120000Z
+DTSTART:20261218T200000Z
+DTEND:20261218T210000Z
+RECURRENCE-ID:20261218T200000Z
+SUMMARY:Weekly sync
+STATUS:CANCELLED
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/calendars/user/kittens@example.com/Default/9b2f0c1e-5a4d-4e77-9c1b-2f8e6d0a3c11.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"7d0b2e4f6a8c1b3d5e7f9a0c2b4d6e8f"</D:getetag>
+        <C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//CyrusIMAP.org/Cyrus//EN
+BEGIN:VEVENT
+UID:9b2f0c1e-5a4d-4e77-9c1b-2f8e6d0a3c11
+DTSTAMP:20260104T100000Z
+DTSTART;VALUE=DATE:20261224
+DTEND;VALUE=DATE:20261225
+SUMMARY:Ada's birthday
+STATUS:CONFIRMED
+TRANSP:TRANSPARENT
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>

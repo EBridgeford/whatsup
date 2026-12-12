@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/calendars/user/kittens@example.com/Personal/6d0a3f8b-2c1e-4a7b-9f10-111213141516.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"8e1d3c5b7a9f0e2d4c6b8a0f2e4d6c8b"</D:getetag>
+        <C:calendar-data>BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//CyrusIMAP.org/Cyrus//EN
+BEGIN:VEVENT
+UID:6d0a3f8b-2c1e-4a7b-9f10-111213141516
+DTSTAMP:20261210T120000Z
+DTSTART:20261220T150000Z
+DTEND:20261220T160000Z
+SUMMARY:Dentist
+LOCATION:12 Oak Street
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+END:VEVENT
+BEGIN:VEVENT
+UID:6d0a3f8b-2c1e-4a7b-9f10-111213141516
+DTSTAMP:20261210T120000Z
+DTSTART:20270701T090000Z
+DTEND:20270701T170000Z
+SUMMARY:Summer camp
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>
