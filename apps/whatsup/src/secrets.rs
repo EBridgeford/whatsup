@@ -7,7 +7,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -89,7 +89,12 @@ impl Secrets {
         let target = self.path(reference)?;
         whatsup_store::secure_profile_dir(&self.profile)
             .map_err(|error| format!("cannot create {}: {error}", self.profile.display()))?;
-        fs::create_dir_all(&self.dir)
+        // Created at 0700 in one step rather than created at the umask and tightened after, so
+        // the directory never exists wider than its contents need.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)
             .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("cannot lock down {}: {error}", self.dir.display()))?;
@@ -117,7 +122,9 @@ impl Secrets {
                 .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
         }
         fs::rename(&temporary, &target)
-            .map_err(|error| format!("cannot install {}: {error}", target.display()))
+            .map_err(|error| format!("cannot install {}: {error}", target.display()))?;
+        whatsup_store::sync_parent_dir(&target)
+            .map_err(|error| format!("cannot sync {}: {error}", self.dir.display()))
     }
 
     /// Removes one secret and any staging file a crashed write left behind.
@@ -128,9 +135,10 @@ impl Secrets {
         let path = self.path(reference)?;
         let staging = Self::staging_path(&path);
         let mut first_error: Option<String> = None;
+        let mut removed = false;
         for file in [&path, &staging] {
             match fs::remove_file(file) {
-                Ok(()) => {}
+                Ok(()) => removed = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     first_error.get_or_insert_with(|| {
@@ -138,6 +146,10 @@ impl Secrets {
                     });
                 }
             }
+        }
+        if removed && let Err(error) = whatsup_store::sync_parent_dir(&path) {
+            first_error
+                .get_or_insert_with(|| format!("cannot sync {}: {error}", self.dir.display()));
         }
         match first_error {
             Some(sentence) => Err(sentence),
@@ -266,6 +278,26 @@ mod tests {
         let secret = secrets.google(&reference).unwrap();
         assert_eq!(secret.refresh_token, "rt-2");
         assert_eq!(secret.client_secret, "client-secret");
+
+        // The profile itself is private too, and the secrets directory is 0700 as the write
+        // creates it; a wider one is tightened by the next write rather than left alone.
+        assert_eq!(
+            fs::metadata(&temp.base).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        secrets
+            .update_google_refresh_token(&reference, "rt-3")
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(secrets.google(&reference).unwrap().refresh_token, "rt-3");
 
         // The temporary name is gone after the rename.
         assert!(!dir.join("work.json.new").exists());

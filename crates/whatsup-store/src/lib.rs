@@ -61,6 +61,19 @@ pub fn secure_profile_dir(profile: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(profile, std::fs::Permissions::from_mode(DIR_MODE))
 }
 
+/// Flush the directory that holds `path`, so a rename or an unlink in it is durable.
+///
+/// A file's own `sync_all` does not cover the directory entry a rename or a removal changed;
+/// without this a power loss can leave a fresh `accounts.json` pointing at a secret whose
+/// rename was lost. Opening the directory read-only and syncing it is the std way to ask.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Everything that can go wrong talking to a profile.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

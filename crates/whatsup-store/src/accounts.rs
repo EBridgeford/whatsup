@@ -313,7 +313,8 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
         file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temp, path)
+        std::fs::rename(&temp, path)?;
+        crate::sync_parent_dir(path)
     })();
     if outcome.is_err() {
         std::fs::remove_file(&temp).ok();

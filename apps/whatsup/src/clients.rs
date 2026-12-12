@@ -207,7 +207,8 @@ fn write_file(profile: &Path, text: &str) -> Result<(), String> {
         file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&temporary, &path)
+        fs::rename(&temporary, &path)?;
+        whatsup_store::sync_parent_dir(&path)
     })();
     match outcome {
         Ok(()) => Ok(()),
