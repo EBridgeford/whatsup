@@ -988,7 +988,7 @@ fn create_event_rejects_invalid_arguments_without_creating() {
         (json!({"end": "2026-02-30T00:00:00Z"}), "end"),
         (
             json!({"start": "2026-12-16T17:00:00Z"}),
-            "end must not be before start",
+            "the event ends before it starts",
         ),
         (json!({"title": "   "}), "title"),
         (json!({"calendar": ""}), "calendar"),

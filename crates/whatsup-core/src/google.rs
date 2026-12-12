@@ -15,7 +15,11 @@ use crate::time::{format_rfc3339_utc, parse_date, parse_rfc3339};
 pub const SCOPE_READ: &str = "https://www.googleapis.com/auth/calendar.readonly";
 
 /// The OAuth scope for reading calendars and creating events in them.
-pub const SCOPE_WRITE: &str = "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events";
+///
+/// `calendar.events` alone covers `events.list` and `events.insert` but not
+/// `calendarList.list`, which listing calendars needs; `calendar.calendarlist.readonly`
+/// covers that. Neither includes plain `calendar.readonly`.
+pub const SCOPE_WRITE: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events";
 
 /// The scope to ask for: [`SCOPE_WRITE`] when the account may be written to, else [`SCOPE_READ`].
 pub fn scope(writable: bool) -> &'static str {
@@ -766,13 +770,14 @@ mod tests {
         assert_eq!(scope(false), SCOPE_READ);
         assert_eq!(scope(true), SCOPE_WRITE);
         assert_ne!(SCOPE_READ, SCOPE_WRITE);
-        assert!(granted(SCOPE_WRITE, SCOPE_READ));
+        assert!(granted(SCOPE_READ, SCOPE_READ));
         assert!(granted(SCOPE_WRITE, SCOPE_WRITE));
+        assert!(!granted(SCOPE_WRITE, SCOPE_READ));
         assert!(!granted(SCOPE_READ, SCOPE_WRITE));
         assert!(granted("", ""));
         assert!(!granted("", SCOPE_READ));
         assert!(granted(
-            " openid https://www.googleapis.com/auth/calendar.readonly  https://www.googleapis.com/auth/calendar.events ",
+            " openid https://www.googleapis.com/auth/calendar.calendarlist.readonly  https://www.googleapis.com/auth/calendar.events ",
             SCOPE_WRITE
         ));
     }

@@ -18,6 +18,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::create;
 use crate::event::{Calendar, Event, EventKey, NewEvent, Status};
 use crate::feed::{ChangeType, FeedRow};
 use crate::render;
@@ -137,9 +138,6 @@ pub const INSTRUCTIONS: &str = "whatsup serves the user's own calendars from a l
 
 /// A week in seconds: the default length of a `list_events` window.
 const WEEK: i64 = 7 * 86_400;
-
-/// A day in seconds: the granularity of an all-day event's start and end.
-const DAY: i64 = 86_400;
 
 /// Two days either side of an `upcoming` range, so an all-day event whose local midnight
 /// shifts far from its floating date is still fetched by the backend.
@@ -798,7 +796,7 @@ fn invoke(
 
 /// The `create_event` arguments as a [NewEvent]: `start` and `end` are either both RFC
 /// 3339 instants (a timed event) or both `YYYY-MM-DD` dates (an all-day one), and the
-/// result must pass [check_new_event].
+/// result must pass [create::check].
 fn new_event(arguments: &Map<String, Value>) -> Result<NewEvent, String> {
     let calendar = required_string(arguments, "calendar")?;
     let title = required_string(arguments, "title")?;
@@ -827,7 +825,7 @@ fn new_event(arguments: &Map<String, Value>) -> Result<NewEvent, String> {
         end,
         all_day,
     };
-    check_new_event(&new)?;
+    create::check(&new)?;
     Ok(new)
 }
 
@@ -851,28 +849,6 @@ fn event_time(field: &str, text: &str) -> Result<EventTime, String> {
     Err(format!(
         "{field} is neither an RFC 3339 instant nor a YYYY-MM-DD date: {text:?}"
     ))
-}
-
-/// The rules a new event must pass before it is sent. Same rules as `create::check`,
-/// restated here until that module lands.
-fn check_new_event(new: &NewEvent) -> Result<(), String> {
-    if new.calendar.is_empty() {
-        return Err("the calendar is empty: a created event needs one".to_owned());
-    }
-    if new.title.trim().is_empty() {
-        return Err("the title is empty: a created event needs one".to_owned());
-    }
-    if new.all_day {
-        if new.start % DAY != 0 || new.end % DAY != 0 {
-            return Err("an all-day event must start and end at midnight UTC".to_owned());
-        }
-        if new.end <= new.start {
-            return Err("end must be after start for an all-day event".to_owned());
-        }
-    } else if new.end < new.start {
-        return Err("end must not be before start".to_owned());
-    }
-    Ok(())
 }
 
 /// Turns a backend answer into a tool outcome: `Err` becomes a refusal sentence.
