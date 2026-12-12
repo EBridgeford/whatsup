@@ -45,7 +45,7 @@ The repository has a flake (`flake.nix`) whose default package holds both binari
 
 To install it and register the MCP server, the configuration repository (`~/eric-nixos`)
 carries one module for it, `modules/whatsup.nix`, plus the flake input in `flake.nix`
-(`git+file:///home/eric/projects/whatsup`, following the configuration's `nixpkgs`). The
+(`github:EBridgeford/whatsup`, following the configuration's `nixpkgs`). The
 module puts the package on the Linux package list and adds `mcp.servers.whatsup` to the
 generated `opencode.json` through the configuration's `opencode.settings` option. With
 both in place, rebuild the way this machine is normally rebuilt (no agents running).
@@ -56,10 +56,8 @@ is the registration. The server is launched as `whatsup mcp --client opencode`; 
 name is what `whatsup agents allow` grants to (see the README), and it grants nothing by
 itself.
 
-The flake input is a path on this machine, so the module is Linux only. The Mac
-configuration evaluates to the same system without the checkout present. A Linux host
-without the checkout (another machine, or CI evaluating this host) cannot evaluate until
-whatsup has a remote the input can point at.
+The flake input is the public GitHub repository, so any machine, and CI, can fetch it. The
+module is Linux only for now; the Mac configuration does not use it.
 ### Anywhere else (cargo)
 
     cd /path/to/whatsup
@@ -98,7 +96,8 @@ a person runs this in a terminal and types the client's name when asked:
 
 ## Updating
 
-1. Commit (or pull) in the whatsup repository.
+1. Commit and push in the whatsup repository: the configuration builds what is on GitHub,
+   not the local checkout.
 2. Nix: `cd ~/eric-nixos && nix flake update whatsup`, then rebuild.
    Cargo: run the two `cargo install` commands again.
 3. Restart whatever keeps a `whatsup mcp` process alive (OpenCode's service pools one), so
