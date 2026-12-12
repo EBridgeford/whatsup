@@ -203,6 +203,67 @@ fn caldav_sync_mirrors_the_server_and_reconciles_deleted_events() {
     assert_eq!(state[0].at, common::now_epoch());
 }
 
+/// A principal answer that points the sync at another host than the account's own.
+const OFF_ORIGIN_PRINCIPAL: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:current-user-principal>
+          <D:href>https://other.example.com/dav/principals/user/kittens@example.com/</D:href>
+        </D:current-user-principal>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+#[test]
+fn a_sync_with_an_off_origin_principal_fails_without_sending_the_sign_in_there() {
+    let temp = common::Temp::new("caldav", "off-origin");
+    let fake = common::Fake::start();
+    fake.on_path("PROPFIND", "/", 207, common::XML, OFF_ORIGIN_PRINCIPAL);
+
+    common::add_caldav(
+        &temp,
+        "example",
+        &fake.base(),
+        "kittens@example.com",
+        PASSWORD,
+    )
+    .success();
+
+    let sync = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
+    sync.failed();
+    assert_eq!(
+        sync.stdout,
+        "account=example ok=false events=0 upserted=0 deleted=0 incomplete=0 warnings=0\n"
+    );
+    assert!(
+        sync.stderr.contains("pointed at another server"),
+        "{}",
+        sync.stderr
+    );
+    assert!(
+        sync.stderr.contains("https://other.example.com:443"),
+        "{}",
+        sync.stderr
+    );
+    assert!(!sync.stderr.contains(PASSWORD), "{}", sync.stderr);
+    assert!(
+        !sync
+            .stderr
+            .contains(&basic_auth("kittens@example.com", PASSWORD)),
+        "{}",
+        sync.stderr
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].method, "PROPFIND");
+    assert_eq!(requests[0].target, "/");
+}
+
 #[test]
 fn syncing_one_named_account_leaves_the_others_alone() {
     let temp = common::Temp::new("caldav", "one-account");

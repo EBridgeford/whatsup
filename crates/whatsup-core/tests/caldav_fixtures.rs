@@ -4,7 +4,7 @@ use whatsup_core::caldav::{
     CaldavSync, DavProp, basic_auth, calendar_query_body, parse_multistatus,
     propfind_calendars_body, propfind_home_body, propfind_principal_body,
 };
-use whatsup_core::event::{Calendar, Event, EventKey, Response, Status, Window};
+use whatsup_core::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
 use whatsup_core::http::{self, HttpRequest, HttpResponse, Machine, SourceError};
 use whatsup_core::ical::{self, NoZones, ZoneResolver};
 use whatsup_core::time::{Civil, epoch_from_civil, parse_rfc3339};
@@ -283,6 +283,30 @@ fn discovery() -> Vec<HttpResponse> {
     ]
 }
 
+/// `PRINCIPAL` with its principal href replaced by `href`.
+fn principal_href(href: &str) -> String {
+    PRINCIPAL.replace("/dav/principals/user/kittens@example.com/", href)
+}
+
+/// `HOME` with its home-set href replaced by `href`.
+fn home_href(href: &str) -> String {
+    HOME.replace("/dav/calendars/user/kittens@example.com/", href)
+}
+
+/// Asserts the sync stopped with a refusal naming `needle` and without the sign-in.
+fn assert_refused(output: &Result<Fetched, SourceError>, needle: &str) {
+    match output {
+        Err(SourceError::Refused(sentence)) => {
+            assert!(sentence.contains(needle), "{sentence}");
+            assert!(
+                !sentence.contains(&basic_auth(USER, PASSWORD)),
+                "the refusal carries the sign-in: {sentence}"
+            );
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
 #[test]
 fn scripted_sync_discovers_two_calendars() {
     let mut answers = discovery();
@@ -482,6 +506,105 @@ fn percent_encoded_calendar_hrefs_keep_the_request_and_decode_the_id() {
         "/dav/calendars/user/kittens@example.com/My Calendar"
     );
     assert_eq!(fetched.calendars[0].name, "Default");
+}
+
+#[test]
+fn an_off_origin_principal_href_is_refused_before_any_request_to_it() {
+    let (output, requests) = run_script(vec![answer(
+        207,
+        &principal_href("https://other.example.com/p/"),
+    )]);
+    assert_refused(&output, "https://other.example.com:443");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, BASE);
+}
+
+#[test]
+fn a_scheme_relative_principal_href_is_refused_before_any_request_to_it() {
+    let (output, requests) =
+        run_script(vec![answer(207, &principal_href("//other.example.com/p/"))]);
+    assert_refused(&output, "https://other.example.com:443");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, BASE);
+}
+
+#[test]
+fn a_principal_href_that_downgrades_to_plain_http_is_refused() {
+    let (output, requests) = run_script(vec![answer(
+        207,
+        &principal_href("http://caldav.example.com/p/"),
+    )]);
+    assert_refused(&output, "http://caldav.example.com:80");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, BASE);
+}
+
+#[test]
+fn an_off_origin_home_set_href_is_refused_before_any_request_to_it() {
+    let mut answers = vec![
+        answer(207, PRINCIPAL),
+        answer(207, &home_href("https://other.example.com/c/")),
+    ];
+    answers.push(answer(207, CALENDARS));
+    let (output, requests) = run_script(answers);
+    assert_refused(&output, "https://other.example.com:443");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url, BASE);
+    assert_eq!(
+        requests[1].url,
+        format!("{BASE}dav/principals/user/{USER}/")
+    );
+}
+
+#[test]
+fn an_off_origin_calendar_href_fails_the_sync_without_a_report_to_it() {
+    let calendars = CALENDARS.replace(
+        "/dav/calendars/user/kittens@example.com/Default/",
+        "https://other.example.com/x/",
+    );
+    let mut answers = discovery();
+    answers[2] = answer(207, &calendars);
+    answers.push(answer(207, QUERY_DEFAULT));
+    answers.push(answer(207, QUERY_PERSONAL));
+    let (output, requests) = run_script(answers);
+    assert_refused(&output, "https://other.example.com:443");
+    assert_eq!(requests.len(), 3, "{:?}", requests);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.contains("other.example.com")),
+        "{:?}",
+        requests
+    );
+    assert!(
+        requests.iter().all(|request| request.url.starts_with(BASE)),
+        "{:?}",
+        requests
+    );
+}
+
+#[test]
+fn absolute_same_origin_hrefs_still_work() {
+    for principal_url in [
+        format!("{BASE}dav/principals/user/{USER}/"),
+        format!("https://CALDAV.example.com:443/dav/principals/user/{USER}/"),
+    ] {
+        let mut answers = vec![
+            answer(207, &principal_href(&principal_url)),
+            answer(207, HOME),
+            answer(207, CALENDARS),
+        ];
+        answers.push(answer(207, QUERY_DEFAULT));
+        answers.push(answer(207, QUERY_PERSONAL));
+        let (output, requests) = run_script(answers);
+        let fetched = match output {
+            Ok(fetched) => fetched,
+            Err(error) => panic!("{principal_url}: {error:?}"),
+        };
+        assert_eq!(requests[1].url, principal_url);
+        assert_eq!(fetched.calendars.len(), 2);
+        assert_eq!(fetched.events.len(), 6);
+    }
 }
 
 #[test]

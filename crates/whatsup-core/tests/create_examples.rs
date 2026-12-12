@@ -453,6 +453,27 @@ fn a_calendar_id_without_a_trailing_slash_gets_exactly_one_before_the_file_name(
 }
 
 #[test]
+fn a_caldav_create_off_the_account_origin_is_refused_before_any_request() {
+    for calendar in ["//other.example.com/x", "https://other.example.com/x"] {
+        let (seen, outcome) = run(caldav(calendar), response(201, Vec::new()));
+        assert!(seen.is_empty(), "{calendar}: {seen:?}");
+        match outcome {
+            Err(SourceError::Refused(sentence)) => {
+                assert!(
+                    sentence.contains("https://other.example.com:443"),
+                    "{calendar}: {sentence}"
+                );
+                assert!(
+                    !sentence.contains("bWU6aHVudGVyMg=="),
+                    "the refusal carries the sign-in: {sentence}"
+                );
+            }
+            other => panic!("expected Refused for {calendar}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn caldav_statuses_map_to_the_documented_answers() {
     let new = {
         let mut new = dentist();

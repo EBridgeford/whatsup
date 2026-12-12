@@ -8,7 +8,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::caldav::{basic_auth, resolve_href};
+use crate::caldav::{basic_auth, off_origin_sentence, resolve_href, same_origin};
 use crate::event::{Event, EventKey, NewEvent, Response, Status};
 use crate::google::{self, GoogleEndpoints};
 use crate::http::{HttpRequest, HttpResponse, Machine, SourceError, Step, percent_encode};
@@ -293,6 +293,7 @@ pub fn ics(new: &NewEvent, dtstamp: i64) -> String {
 /// The CalDAV create machine: one `PUT` of one `.ics` resource, then the answer it got.
 pub struct CaldavCreate {
     account: String,
+    base_url: String,
     auth: String,
     new: NewEvent,
     url: String,
@@ -315,6 +316,7 @@ impl CaldavCreate {
         let body = ics(&new, now).into_bytes();
         Self {
             account: account.to_owned(),
+            base_url: base_url.trim().to_owned(),
             auth: basic_auth(username, password),
             new,
             url,
@@ -358,6 +360,13 @@ impl Machine for CaldavCreate {
     fn step(&mut self, input: Option<HttpResponse>) -> Step<Created> {
         match (input, self.sent) {
             (None, false) => {
+                if !same_origin(&self.url, &self.base_url) {
+                    return Step::Done(Err(SourceError::Refused(off_origin_sentence(
+                        &self.account,
+                        &self.url,
+                        &self.base_url,
+                    ))));
+                }
                 self.sent = true;
                 Step::Send(HttpRequest {
                     method: "PUT".to_owned(),

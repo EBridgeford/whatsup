@@ -303,6 +303,76 @@ fn split_origin(url: &str) -> Option<(String, &str)> {
     Some((format!("{scheme}://{authority}"), path))
 }
 
+/// The origin of `url`: lower-cased scheme, lower-cased host and effective port.
+///
+/// The effective port is the explicit one, else 443 for `https` and 80 for `http`. A URL
+/// whose authority carries user information (`@`), or that has no scheme or host, has no
+/// origin.
+pub fn origin(url: &str) -> Option<(String, String, u16)> {
+    let url = url.trim();
+    let scheme = scheme_of(url)?;
+    let rest = url.get(scheme.len() + 1..)?;
+    let rest = rest.strip_prefix("//")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..end)?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(literal) => {
+            let close = literal.find(']')?;
+            let host = literal.get(..close)?;
+            match literal.get(close + 1..)? {
+                "" => (host, None),
+                tail => (host, Some(tail.strip_prefix(':')?)),
+            }
+        }
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    let port = match port {
+        Some(text) if !text.is_empty() => text.parse().ok()?,
+        _ => default_port?,
+    };
+    Some((scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), port))
+}
+
+/// Whether `a` and `b` name the same origin.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (origin(a), origin(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// `url`'s origin as text, or that it has none.
+fn origin_text(url: &str) -> String {
+    match origin(url) {
+        Some((scheme, host, port)) => format!("{scheme}://{host}:{port}"),
+        None => "an address with no origin".to_owned(),
+    }
+}
+
+/// The sentence for a URL that is not on the account URL's origin: whatsup refuses to send
+/// the account's sign-in anywhere else.
+pub(crate) fn off_origin_sentence(account: &str, url: &str, base_url: &str) -> String {
+    format!(
+        "the CalDAV server for {account} pointed at another server ({}); whatsup only sends this account's sign-in to {}",
+        origin_text(url),
+        origin_text(base_url),
+    )
+}
+
 /// Turns an absolute-path or absolute-URL `href` into an absolute URL against `base_url`.
 ///
 /// `%XX` escapes are preserved as they are.
@@ -425,6 +495,13 @@ impl CaldavSync {
         body: String,
         state: State,
     ) -> Step<Fetched> {
+        if url != self.base_url && !same_origin(&url, &self.base_url) {
+            return Step::Done(Err(SourceError::Refused(off_origin_sentence(
+                &self.account,
+                &url,
+                &self.base_url,
+            ))));
+        }
         self.state = state;
         self.awaiting = url.clone();
         Step::Send(HttpRequest {
@@ -693,6 +770,41 @@ mod tests {
             path_of("https://caldav.example.com/dav/calendars/u/My%20Calendar/"),
             "/dav/calendars/u/My Calendar"
         );
+    }
+
+    #[test]
+    fn origins_are_scheme_host_and_effective_port() {
+        assert_eq!(
+            origin("https://caldav.example.com/"),
+            Some(("https".to_owned(), "caldav.example.com".to_owned(), 443))
+        );
+        assert_eq!(
+            origin("https://CalDav.Example.COM:8443/x"),
+            Some(("https".to_owned(), "caldav.example.com".to_owned(), 8443))
+        );
+        assert_eq!(
+            origin("http://caldav.example.com"),
+            Some(("http".to_owned(), "caldav.example.com".to_owned(), 80))
+        );
+        assert_eq!(origin("https://user:pw@caldav.example.com/"), None);
+        assert_eq!(origin("//caldav.example.com/x"), None);
+        assert_eq!(origin("/dav/calendars/"), None);
+        assert!(same_origin(
+            "https://CALDAV.example.com:443/a",
+            "https://caldav.example.com/b"
+        ));
+        assert!(!same_origin(
+            "https://caldav.example.com/",
+            "http://caldav.example.com/"
+        ));
+        assert!(!same_origin(
+            "https://caldav.example.com/",
+            "https://other.example.com/"
+        ));
+        assert!(!same_origin(
+            "https://caldav.example.com:444/",
+            "https://caldav.example.com/"
+        ));
     }
 
     #[test]
