@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use common::{TempProfile, account, calendar, event, note, state};
+use common::{TempProfile, account, all_rows, calendar, event, state};
 use rusqlite::Connection;
 use whatsup_core::event::Event;
 use whatsup_core::sync::SyncPlan;
@@ -16,7 +16,7 @@ use whatsup_store::{DB_FILE, Error, SCHEMA, Store};
 const ME: &str = "me@example.com";
 const WORK: &str = "work@example.com";
 
-fn seed(store: &mut Store, name: &str, events: &[Event], start: i64) {
+fn seed(store: &mut Store, name: &str, events: &[Event]) {
     store.put_account(&account(name)).unwrap();
     store
         .apply_sync(
@@ -27,15 +27,6 @@ fn seed(store: &mut Store, name: &str, events: &[Event], start: i64) {
                 delete: Vec::new(),
             },
             &state(name, 1, true, "ok", events.len() as i64),
-        )
-        .unwrap();
-    store
-        .mark_notified(
-            &events
-                .iter()
-                .map(|e| note(name, "c", &e.key.id, e.start))
-                .collect::<Vec<_>>(),
-            start,
         )
         .unwrap();
 }
@@ -92,7 +83,7 @@ fn store_open_replaces_a_database_at_another_version() {
         let tmp = TempProfile::new(&format!("admin-stale-{version}"));
         {
             let mut store = Store::open(tmp.path()).unwrap();
-            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)], 300);
+            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)]);
             assert_eq!(store.all_events().unwrap().len(), 1);
         }
         {
@@ -116,8 +107,8 @@ fn store_open_replaces_a_database_at_another_version() {
             "user_version {version}: the old events are gone"
         );
         assert!(
-            store.notified().unwrap().is_empty(),
-            "user_version {version}: the old reminders are gone"
+            all_rows(&store).is_empty(),
+            "user_version {version}: the old changes are gone"
         );
         assert!(
             store.sync_states().unwrap().is_empty(),
@@ -139,6 +130,7 @@ fn store_open_replaces_a_database_at_another_version() {
             )
             .unwrap();
         assert_eq!(store.all_events().unwrap(), vec![fresh]);
+        assert_eq!(all_rows(&store).len(), 1);
     }
 }
 
@@ -181,7 +173,7 @@ fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
         let tmp = TempProfile::new(&format!("admin-reader-stale-{version}"));
         {
             let mut store = Store::open(tmp.path()).unwrap();
-            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)], 300);
+            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)]);
         }
         {
             let conn = Connection::open(tmp.db()).unwrap();
@@ -228,7 +220,7 @@ fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
 }
 
 #[test]
-fn prune_removes_only_rows_that_ended_before_the_cutoff() {
+fn prune_removes_only_events_that_ended_before_the_cutoff() {
     let tmp = TempProfile::new("admin-prune");
     let mut store = Store::open(tmp.path()).unwrap();
     store.put_account(&account(ME)).unwrap();
@@ -249,12 +241,9 @@ fn prune_removes_only_rows_that_ended_before_the_cutoff() {
             &state(ME, 1, true, "ok", 4),
         )
         .unwrap();
-    store
-        .mark_notified(&[note(ME, "c", "old", 150), note(ME, "c", "new", 500)], 900)
-        .unwrap();
 
-    let pruned = store.prune(400).unwrap();
-    assert_eq!(pruned, 3, "two expired events and one expired reminder");
+    // A cutoff for changes below every recorded instant keeps the feed as it is.
+    assert_eq!(store.prune(400, 0).unwrap(), 2, "two expired events");
     let remaining = store
         .all_events()
         .unwrap()
@@ -262,39 +251,34 @@ fn prune_removes_only_rows_that_ended_before_the_cutoff() {
         .map(|e| e.key.id)
         .collect::<Vec<_>>();
     assert_eq!(remaining, vec!["at-cutoff".to_owned(), "new".to_owned()]);
-    let notified = store.notified().unwrap();
-    assert_eq!(notified.len(), 1);
-    assert!(notified.contains(&note(ME, "c", "new", 500)));
 
     // Untouched: calendars, accounts, sync state, and nothing left to prune.
     assert_eq!(store.calendars().unwrap().len(), 1);
     assert_eq!(store.accounts().unwrap().len(), 1);
     assert_eq!(store.sync_states().unwrap().len(), 1);
     assert_eq!(
-        store.prune(400).unwrap(),
+        store.prune(400, 0).unwrap(),
         0,
         "nothing else is older than the cutoff"
     );
-    assert_eq!(
-        store.prune(700).unwrap(),
-        3,
-        "both events and the reminder go"
-    );
+    assert_eq!(store.prune(700, 0).unwrap(), 2, "both remaining events go");
     assert!(store.all_events().unwrap().is_empty());
-    assert!(store.notified().unwrap().is_empty());
 }
 
 #[test]
 fn remove_account_removes_everything_for_that_account_only() {
     let tmp = TempProfile::new("admin-remove");
     let mut store = Store::open(tmp.path()).unwrap();
-    seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)], 300);
-    seed(&mut store, WORK, &[event(WORK, "c", "1", 100, 200)], 300);
+    seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)]);
+    seed(&mut store, WORK, &[event(WORK, "c", "1", 100, 200)]);
     assert_eq!(store.all_events().unwrap().len(), 2);
 
-    assert!(store.remove_account(ME).unwrap(), "the account existed");
     assert!(
-        !store.remove_account(ME).unwrap(),
+        store.remove_account(ME, 300).unwrap(),
+        "the account existed"
+    );
+    assert!(
+        !store.remove_account(ME, 400).unwrap(),
         "a second removal reports nothing to do"
     );
 
@@ -311,18 +295,13 @@ fn remove_account_removes_everything_for_that_account_only() {
         store.sync_states().unwrap(),
         vec![state(WORK, 1, true, "ok", 1)]
     );
-    assert_eq!(
-        store.notified().unwrap().into_iter().collect::<Vec<_>>(),
-        vec![note(WORK, "c", "1", 100)]
-    );
 
-    // The removed account's rows are gone from every table.
+    // The removed account's rows are gone from every table; the feed keeps its history.
     let conn = Connection::open(tmp.db()).unwrap();
     for (table, column) in [
         ("accounts", "name"),
         ("calendars", "account"),
         ("events", "account"),
-        ("notified", "account"),
         ("sync_state", "account"),
     ] {
         let left: i64 = conn
@@ -334,4 +313,12 @@ fn remove_account_removes_everything_for_that_account_only() {
             .unwrap();
         assert_eq!(left, 0, "{table} still has rows for the removed account");
     }
+    let removed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM changes WHERE account = ?1 AND type = 'account.removed'",
+            [ME],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(removed, 1, "exactly one account.removed row");
 }

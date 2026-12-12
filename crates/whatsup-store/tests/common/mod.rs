@@ -5,10 +5,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use whatsup_core::event::{Calendar, Event, EventKey, NotifiedKey, Response, Status};
-use whatsup_store::{Account, AccountKind, SyncState};
+use whatsup_core::event::{Calendar, Event, EventKey, Response, Status};
+use whatsup_core::feed::{Change, ChangeType, FeedRow};
+use whatsup_store::{Account, AccountKind, ChangePageRows, Store, SyncState};
+
+/// Makes every fixture directory of one process unique, whatever the clock resolution.
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A throwaway directory under the system temp dir, removed on drop.
 pub struct TempProfile {
@@ -22,7 +27,11 @@ impl TempProfile {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let base = env::temp_dir().join(format!("whatsup-store-{test}-{}-{nanos}", process::id()));
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let base = env::temp_dir().join(format!(
+            "whatsup-store-{test}-{}-{nanos}-{sequence}",
+            process::id()
+        ));
         fs::create_dir_all(&base).unwrap();
         let profile = base.join("profile");
         TempProfile { base, profile }
@@ -121,14 +130,6 @@ pub fn key(account: &str, calendar: &str, id: &str) -> EventKey {
     }
 }
 
-/// A reminder dedup key.
-pub fn note(account: &str, calendar: &str, id: &str, start: i64) -> NotifiedKey {
-    NotifiedKey {
-        key: key(account, calendar, id),
-        start,
-    }
-}
-
 /// A sync state.
 pub fn state(account: &str, at: i64, ok: bool, message: &str, events: i64) -> SyncState {
     SyncState {
@@ -138,4 +139,39 @@ pub fn state(account: &str, at: i64, ok: bool, message: &str, events: i64) -> Sy
         message: message.to_owned(),
         events,
     }
+}
+
+/// One page of the feed, unwrapped: a storage failure or a refused cursor panics this fixture.
+pub fn page(
+    store: &Store,
+    after: Option<&str>,
+    limit: usize,
+    types: &[ChangeType],
+    account: Option<&str>,
+) -> ChangePageRows {
+    store
+        .changes(after, limit, types, account)
+        .unwrap()
+        .unwrap()
+}
+
+/// Every feed row, read by paging with a small limit so paging itself is exercised.
+pub fn all_rows(store: &Store) -> Vec<FeedRow> {
+    let mut rows = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = page(store, after.as_deref(), 7, &[], None);
+        let more = page.has_more;
+        let cursor = page.cursor;
+        rows.extend(page.rows);
+        if !more {
+            return rows;
+        }
+        after = Some(cursor);
+    }
+}
+
+/// Every change in the feed, in sequence order.
+pub fn all_changes(store: &Store) -> Vec<Change> {
+    all_rows(store).into_iter().map(|row| row.change).collect()
 }

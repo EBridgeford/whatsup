@@ -2,6 +2,7 @@
 
 use rusqlite::Row;
 use whatsup_core::event::{Event, EventKey, Response, Status};
+use whatsup_core::feed::{Change, ChangeType, FeedRow};
 
 use crate::{Account, AccountKind, Error};
 
@@ -14,6 +15,9 @@ pub(crate) const UPSERT_EVENT: &str = "INSERT OR REPLACE INTO events(\
      account, calendar, id, uid, title, location, description, start, \"end\", \
      all_day, status, response, busy, url) \
      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+
+/// The select list every feed query uses, in the column order [`raw_change`] expects.
+pub(crate) const CHANGE_COLUMNS: &str = "seq, at, type, account, event_json, message";
 
 /// An event row before the enum columns are parsed.
 pub(crate) struct RawEvent {
@@ -77,6 +81,64 @@ impl RawEvent {
             response,
             busy: self.busy != 0,
             url: self.url,
+        })
+    }
+}
+
+/// A feed row before the type column and the JSON payload are parsed.
+pub(crate) struct RawChange {
+    seq: i64,
+    at: i64,
+    kind: String,
+    account: String,
+    event_json: Option<String>,
+    message: String,
+}
+
+/// Read a feed row in [`CHANGE_COLUMNS`] order.
+pub(crate) fn raw_change(row: &Row<'_>) -> rusqlite::Result<RawChange> {
+    Ok(RawChange {
+        seq: row.get(0)?,
+        at: row.get(1)?,
+        kind: row.get(2)?,
+        account: row.get(3)?,
+        event_json: row.get(4)?,
+        message: row.get(5)?,
+    })
+}
+
+impl RawChange {
+    /// Turn the row into a [`FeedRow`], rejecting text this build cannot interpret.
+    ///
+    /// Event changes carry the event and account changes do not; a row that disagrees with its
+    /// own type is reported instead of being served.
+    pub(crate) fn into_feed_row(self) -> Result<FeedRow, Error> {
+        let kind = ChangeType::parse(&self.kind)
+            .ok_or_else(|| Error::Invalid(format!("unknown change type {:?}", self.kind)))?;
+        let event = match self.event_json {
+            Some(json) => Some(serde_json::from_str::<Event>(&json).map_err(|err| {
+                Error::Invalid(format!("a recorded event could not be read: {err}"))
+            })?),
+            None => None,
+        };
+        let carries_event = matches!(
+            kind,
+            ChangeType::EventAdded | ChangeType::EventChanged | ChangeType::EventRemoved
+        );
+        if carries_event != event.is_some() {
+            return Err(Error::Invalid(format!(
+                "a {kind:?} change is recorded with the wrong event payload"
+            )));
+        }
+        Ok(FeedRow {
+            seq: self.seq,
+            at: self.at,
+            change: Change {
+                kind,
+                account: self.account,
+                event,
+                message: self.message,
+            },
         })
     }
 }

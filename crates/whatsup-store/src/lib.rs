@@ -1,23 +1,27 @@
 //! SQLite persistence for whatsup.
 //!
-//! One profile directory holds `whatsup.sqlite`. [`Store`] is the write handle; [`Reader`] is a
-//! read-only handle that never creates a profile or a database and works while another process
-//! (or another connection in this process) is writing.
+//! One profile directory holds `whatsup.sqlite`. [`Store`] is the write handle and the only
+//! place that appends to the durable change feed; [`Reader`] is a read-only handle that never
+//! creates a profile or a database and works while another process (or another connection in
+//! this process) is writing.
+//!
+//! A consumer follows the feed by keeping the cursor [`Reader::changes`] hands it: the store
+//! keeps the ordered changes and no per-consumer state, so nothing has to be marked as read.
 
-use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use whatsup_core::event::{Calendar, Event, EventKey, NotifiedKey};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use whatsup_core::event::{Calendar, Event, EventKey};
+use whatsup_core::feed::{self, Change, ChangeType, Cursor, CursorError, FeedRow};
 use whatsup_core::sync::SyncPlan;
 
 mod row;
 mod schema;
 
 /// The schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA: i32 = 1;
+pub const SCHEMA: i32 = 2;
 /// The database file name inside a profile directory.
 pub const DB_FILE: &str = "whatsup.sqlite";
 
@@ -82,6 +86,20 @@ pub struct SyncState {
     pub ok: bool,
     pub message: String,
     pub events: i64,
+}
+
+/// One page of the change feed, as a consumer reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangePageRows {
+    /// The database's feed id: the first half of every cursor it issues.
+    pub feed: String,
+    /// The changes after the requested position, in sequence order, at most the requested limit.
+    pub rows: Vec<FeedRow>,
+    /// The position to pass back to read what follows this page. When no row is returned this
+    /// is the newest sequence number the feed has issued, so a filtered reader does not rescan.
+    pub cursor: String,
+    /// Whether more matching rows exist beyond this page.
+    pub has_more: bool,
 }
 
 /// Read-only access to a profile.
@@ -201,25 +219,6 @@ impl Reader {
         }
     }
 
-    /// Every reminder already shown.
-    pub fn notified(&self) -> Result<BTreeSet<NotifiedKey>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT account, calendar, id, start FROM notified")?;
-        let rows = stmt.query_map([], |row| {
-            Ok(NotifiedKey {
-                key: EventKey {
-                    account: row.get(0)?,
-                    calendar: row.get(1)?,
-                    id: row.get(2)?,
-                },
-                start: row.get(3)?,
-            })
-        })?;
-        let keys = rows.collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        Ok(keys)
-    }
-
     /// The last sync state of every account, ordered by account.
     pub fn sync_states(&self) -> Result<Vec<SyncState>, Error> {
         let mut stmt = self
@@ -236,6 +235,109 @@ impl Reader {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Error::from)
+    }
+
+    /// This database's feed id: 16 lowercase hex characters.
+    pub fn feed(&self) -> Result<String, Error> {
+        meta_value(&self.conn, "feed")
+    }
+
+    /// One page of the change feed.
+    ///
+    /// `after` is a cursor this database issued or was handed by a consumer; `limit` is the most
+    /// rows to return; an empty `types` selects every kind, and `account` narrows to one account
+    /// when it is set. `None` starts at the oldest retained change.
+    ///
+    /// The outer error is a storage failure. The inner one reports a cursor that cannot be read
+    /// after ([`CursorError`]); that is an answer to the caller, not a failed read.
+    pub fn changes(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        types: &[ChangeType],
+        account: Option<&str>,
+    ) -> Result<Result<ChangePageRows, CursorError>, Error> {
+        // One read transaction, so the cursor check and the rows it authorises see the same
+        // snapshot even while another process syncs or prunes.
+        let tx = self.conn.unchecked_transaction()?;
+        let feed = meta_value(&tx, "feed")?;
+        let last_dropped_seq = meta_value(&tx, "last_dropped_seq")?
+            .parse::<i64>()
+            .map_err(|_| {
+                Error::Invalid("the profile's last dropped sequence is not a number".to_owned())
+            })?;
+        let (oldest_seq, newest_seq) =
+            tx.query_row("SELECT MIN(seq), MAX(seq) FROM changes", [], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?;
+        // The highest sequence number ever handed out, even if retention dropped that row.
+        let newest_seq = newest_seq.unwrap_or(0).max(last_dropped_seq);
+        let start = match feed::check_cursor(after, &feed, oldest_seq, newest_seq, last_dropped_seq)
+        {
+            Ok(seq) => seq,
+            Err(err) => return Ok(Err(err)),
+        };
+        let newest_cursor = Cursor {
+            feed: feed.clone(),
+            seq: newest_seq,
+        }
+        .encode();
+        if limit == 0 {
+            tx.commit()?;
+            return Ok(Ok(ChangePageRows {
+                feed,
+                rows: Vec::new(),
+                cursor: newest_cursor,
+                has_more: false,
+            }));
+        }
+
+        let mut sql = format!("SELECT {} FROM changes WHERE seq > ?1", row::CHANGE_COLUMNS);
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(start)];
+        if !types.is_empty() {
+            sql.push_str(" AND type IN (");
+            for (index, kind) in types.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                args.push(Box::new(kind.as_str()));
+            }
+            sql.push(')');
+        }
+        if let Some(account) = account {
+            sql.push_str(" AND account = ?");
+            args.push(Box::new(account.to_owned()));
+        }
+        sql.push_str(" ORDER BY seq LIMIT ?");
+        let wanted = i64::try_from(limit).unwrap_or(i64::MAX - 1) + 1;
+        args.push(Box::new(wanted));
+        let raws = {
+            let mut stmt = tx.prepare(&sql)?;
+            let mapped = stmt.query_map(params_from_iter(args), row::raw_change)?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let has_more = raws.len() > limit;
+        let page = raws
+            .into_iter()
+            .take(limit)
+            .map(row::RawChange::into_feed_row)
+            .collect::<Result<Vec<FeedRow>, Error>>()?;
+        let cursor = match page.last() {
+            Some(row) => Cursor {
+                feed: feed.clone(),
+                seq: row.seq,
+            }
+            .encode(),
+            None => newest_cursor,
+        };
+        tx.commit()?;
+        Ok(Ok(ChangePageRows {
+            feed,
+            rows: page,
+            cursor,
+            has_more,
+        }))
     }
 
     /// Run one event query whose select list is exactly [`row::EVENT_COLUMNS`].
@@ -310,27 +412,45 @@ impl Store {
         Ok(())
     }
 
-    /// Remove an account and every row belonging to it. Returns whether the account existed.
-    pub fn remove_account(&mut self, name: &str) -> Result<bool, Error> {
+    /// Remove an account and every row belonging to it, and append an `account.removed` change.
+    /// Returns whether the account existed; a name that was not known appends nothing.
+    pub fn remove_account(&mut self, name: &str, at: i64) -> Result<bool, Error> {
         let tx = self.conn.transaction()?;
         let existed = tx.execute("DELETE FROM accounts WHERE name = ?1", params![name])? > 0;
+        if !existed {
+            tx.commit()?;
+            return Ok(false);
+        }
         for sql in [
             "DELETE FROM events WHERE account = ?1",
             "DELETE FROM calendars WHERE account = ?1",
-            "DELETE FROM notified WHERE account = ?1",
             "DELETE FROM sync_state WHERE account = ?1",
         ] {
             tx.execute(sql, params![name])?;
         }
+        append_change(
+            &tx,
+            at,
+            &Change {
+                kind: ChangeType::AccountRemoved,
+                account: name.to_owned(),
+                event: None,
+                message: String::new(),
+            },
+        )?;
         tx.commit()?;
-        Ok(existed)
+        Ok(true)
     }
 
     /// Apply one sync result for `account` in a single transaction.
     ///
-    /// The account's calendar list is replaced, deletes are applied before upserts, and the
-    /// sync state is written last. Rows are keyed by each event's or key's own
-    /// [`EventKey`] fields; `account` selects whose calendar list and sync state are written.
+    /// The account's calendar list is replaced, deletes are applied before upserts, the sync
+    /// state is written, and finally one feed row is appended per change the plan represents —
+    /// computed against the events as they are stored inside this same transaction — plus an
+    /// account trouble or recovery row when the outcome is a transition. A plan that changes
+    /// nothing and no account transition append nothing, so an unchanged sync leaves the feed
+    /// untouched. Rows are keyed by each event's or key's own [`EventKey`] fields; `account`
+    /// selects whose calendar list, sync state and previous outcome are read.
     pub fn apply_sync(
         &mut self,
         account: &str,
@@ -339,6 +459,26 @@ impl Store {
         state: &SyncState,
     ) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
+        let previous_ok = previous_ok(&tx, account)?;
+        let stored = {
+            let sql = format!(
+                "SELECT {} FROM events WHERE account = ?1 AND calendar = ?2 AND id = ?3",
+                row::EVENT_COLUMNS
+            );
+            let mut load = tx.prepare(&sql)?;
+            let mut stored = Vec::new();
+            for key in plan.delete.iter().chain(plan.upsert.iter().map(|e| &e.key)) {
+                let raw = load
+                    .query_row(params![key.account, key.calendar, key.id], row::raw_event)
+                    .optional()?;
+                if let Some(raw) = raw {
+                    stored.push(raw.into_event()?);
+                }
+            }
+            stored
+        };
+        let changes = feed::changes_for_plan(&stored, plan);
+
         tx.execute("DELETE FROM calendars WHERE account = ?1", params![account])?;
         {
             let mut insert = tx.prepare(
@@ -349,13 +489,10 @@ impl Store {
             }
         }
         {
-            let mut event =
+            let mut delete =
                 tx.prepare("DELETE FROM events WHERE account = ?1 AND calendar = ?2 AND id = ?3")?;
-            let mut reminder = tx
-                .prepare("DELETE FROM notified WHERE account = ?1 AND calendar = ?2 AND id = ?3")?;
             for key in &plan.delete {
-                event.execute(params![key.account, key.calendar, key.id])?;
-                reminder.execute(params![key.account, key.calendar, key.id])?;
+                delete.execute(params![key.account, key.calendar, key.id])?;
             }
         }
         {
@@ -380,46 +517,67 @@ impl Store {
             }
         }
         write_state(&tx, account, state)?;
+        for change in &changes {
+            append_change(&tx, state.at, change)?;
+        }
+        if let Some(change) = feed::account_change(previous_ok, state.ok, account, &state.message) {
+            append_change(&tx, state.at, &change)?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// Record a sync attempt, for example a failed one.
+    /// Record a sync attempt — for example a failed one — in one transaction.
+    ///
+    /// Writes the sync state and appends an `account.trouble` or `account.recovered` row when
+    /// the outcome is a transition; a repeated failure or a repeated success appends nothing.
     pub fn record_sync(&mut self, state: &SyncState) -> Result<(), Error> {
-        write_state(&self.conn, &state.account, state)
+        let tx = self.conn.transaction()?;
+        let previous_ok = previous_ok(&tx, &state.account)?;
+        write_state(&tx, &state.account, state)?;
+        if let Some(change) =
+            feed::account_change(previous_ok, state.ok, &state.account, &state.message)
+        {
+            append_change(&tx, state.at, &change)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
-    /// Remember that these reminders were shown. Returns how many rows were new.
-    pub fn mark_notified(&mut self, keys: &[NotifiedKey], at: i64) -> Result<usize, Error> {
+    /// Drop events that ended before `events_before` and feed rows recorded before
+    /// `changes_before`.
+    ///
+    /// Dropping a past event appends nothing: the feed reports upstream changes, not the local
+    /// cache aging. Dropping feed rows moves the database's `last_dropped_seq` up to the highest
+    /// sequence number it dropped, so a cursor that pointed into the dropped range is refused
+    /// and sequence numbers are never reused. Returns how many rows were removed.
+    pub fn prune(&mut self, events_before: i64, changes_before: i64) -> Result<usize, Error> {
         let tx = self.conn.transaction()?;
-        let mut inserted = 0usize;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO notified(account, calendar, id, start, at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for key in keys {
-                inserted += stmt.execute(params![
-                    key.key.account,
-                    key.key.calendar,
-                    key.key.id,
-                    key.start,
-                    at
-                ])?;
+        let dropped_seq: Option<i64> = tx.query_row(
+            "SELECT MAX(seq) FROM changes WHERE at < ?1",
+            params![changes_before],
+            |row| row.get(0),
+        )?;
+        let events = tx.execute(
+            "DELETE FROM events WHERE \"end\" < ?1",
+            params![events_before],
+        )?;
+        let changes = tx.execute("DELETE FROM changes WHERE at < ?1", params![changes_before])?;
+        if let Some(dropped) = dropped_seq {
+            let high_water = meta_value(&tx, "last_dropped_seq")?
+                .parse::<i64>()
+                .map_err(|_| {
+                    Error::Invalid("the profile's last dropped sequence is not a number".to_owned())
+                })?;
+            if dropped > high_water {
+                tx.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'last_dropped_seq'",
+                    params![dropped.to_string()],
+                )?;
             }
         }
         tx.commit()?;
-        Ok(inserted)
-    }
-
-    /// Drop events that ended before `before` and reminders for starts before it.
-    /// Returns how many rows were removed.
-    pub fn prune(&mut self, before: i64) -> Result<usize, Error> {
-        let tx = self.conn.transaction()?;
-        let events = tx.execute("DELETE FROM events WHERE \"end\" < ?1", params![before])?;
-        let notified = tx.execute("DELETE FROM notified WHERE start < ?1", params![before])?;
-        tx.commit()?;
-        Ok(events + notified)
+        Ok(events + changes)
     }
 }
 
@@ -455,6 +613,18 @@ fn folds_to(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(needle)
 }
 
+/// The account's previous sync outcome, if it has one.
+fn previous_ok(conn: &Connection, account: &str) -> Result<Option<bool>, Error> {
+    let ok: Option<i64> = conn
+        .query_row(
+            "SELECT ok FROM sync_state WHERE account = ?1",
+            params![account],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(ok.map(|value| value != 0))
+}
+
 /// Insert or replace the sync state of `account`.
 fn write_state(conn: &Connection, account: &str, state: &SyncState) -> Result<(), Error> {
     conn.execute(
@@ -469,6 +639,49 @@ fn write_state(conn: &Connection, account: &str, state: &SyncState) -> Result<()
         ],
     )?;
     Ok(())
+}
+
+/// Append one change to the feed, in the caller's transaction.
+fn append_change(conn: &Connection, at: i64, change: &Change) -> Result<(), Error> {
+    let (calendar, id, start, event_json) =
+        match &change.event {
+            Some(event) => (
+                Some(event.key.calendar.as_str()),
+                Some(event.key.id.as_str()),
+                Some(event.start),
+                Some(serde_json::to_string(event).map_err(|err| {
+                    Error::Invalid(format!("an event could not be recorded: {err}"))
+                })?),
+            ),
+            None => (None, None, None, None),
+        };
+    conn.execute(
+        "INSERT INTO changes(at, type, account, calendar, id, start, event_json, message) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            at,
+            change.kind.as_str(),
+            change.account,
+            calendar,
+            id,
+            start,
+            event_json,
+            change.message
+        ],
+    )?;
+    Ok(())
+}
+
+/// One `meta` value.
+fn meta_value(conn: &Connection, key: &str) -> Result<String, Error> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    value.ok_or_else(|| Error::Invalid(format!("the profile has no {key}")))
 }
 
 #[cfg(test)]
@@ -523,15 +736,19 @@ mod tests {
         let mut store = Store::open(&temp.profile()).unwrap();
         store.put_account(&account("me@example.com")).unwrap();
 
-        let attempted = store.reader().conn.execute(
+        for sql in [
             "INSERT INTO accounts(name, kind, url, username) \
              VALUES('other@example.com', 'google', '', '')",
-            [],
-        );
-        assert!(
-            attempted.is_err(),
-            "the read-only connection accepted a write"
-        );
+            "INSERT INTO changes(at, type, account, message) \
+             VALUES(0, 'account.removed', 'other@example.com', '')",
+            "UPDATE meta SET value = 'fedcba9876543210' WHERE key = 'feed'",
+        ] {
+            let attempted = store.reader().conn.execute(sql, []);
+            assert!(
+                attempted.is_err(),
+                "the read-only connection accepted a write: {sql}"
+            );
+        }
 
         // The writer itself is unharmed.
         store.put_account(&account("other@example.com")).unwrap();
