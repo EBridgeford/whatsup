@@ -205,8 +205,9 @@ impl Backend for Shell {
         let now = self.clock.now();
         let created = match found.kind {
             AccountKind::Google => {
+                // The base is checked again before the secret is read or a request built.
+                let endpoints = sync::google_endpoints(&found.url)?;
                 let access_token = sync::google_access_token(&self.secrets, found)?;
-                let endpoints = sync::google_endpoints(found);
                 let mut machine = GoogleCreate::new(endpoints, account, &access_token, new.clone());
                 http::drive(&mut machine, &mut |request| net::send(request))
                     .map_err(|error| error.to_string())?

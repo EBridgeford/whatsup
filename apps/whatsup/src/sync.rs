@@ -318,17 +318,28 @@ fn fetch(
     }
 }
 
-/// The three Google URLs for a stored account.
-pub fn google_endpoints(account: &Account) -> GoogleEndpoints {
-    if account.url.is_empty() {
-        GoogleEndpoints::default()
-    } else {
-        GoogleEndpoints {
-            auth: format!("{}/auth", account.url),
-            token: format!("{}/token", account.url),
-            api: format!("{}/calendar/v3", account.url),
-        }
+/// The sentence a stored Google API base off this machine fails with.
+const OFF_MACHINE_BASE: &str = "this account's API base is not on this machine, so whatsup \
+will not send its sign-in there; add the account again without --api-base";
+
+/// The three Google URLs for an account whose API base is `account_url`.
+///
+/// An empty base is Google's own. Any other base must name this machine, and the rule is
+/// enforced again here so a value that reached the accounts file some other way — a
+/// hand-edited file, an older build — is never sent the account's sign-in. This runs before
+/// any secret is read and before any request is built.
+pub fn google_endpoints(account_url: &str) -> std::result::Result<GoogleEndpoints, String> {
+    if account_url.is_empty() {
+        return Ok(GoogleEndpoints::default());
     }
+    if net::api_base_refusal(account_url).is_some() {
+        return Err(OFF_MACHINE_BASE.to_owned());
+    }
+    Ok(GoogleEndpoints {
+        auth: format!("{account_url}/auth"),
+        token: format!("{account_url}/token"),
+        api: format!("{account_url}/calendar/v3"),
+    })
 }
 
 /// A fresh Google access token for `account`, renewing and storing the refresh token.
@@ -349,8 +360,8 @@ fn renew_google_token(
     account: &Account,
     send: &mut dyn FnMut(HttpRequest) -> Result<HttpResponse, SourceError>,
 ) -> std::result::Result<String, String> {
+    let endpoints = google_endpoints(&account.url)?;
     let secret = secrets.google(&account.secret)?;
-    let endpoints = google_endpoints(account);
     let request = google::refresh_request(
         &endpoints,
         &secret.client_id,
@@ -376,13 +387,13 @@ fn fetch_google(
     account: &Account,
     window: Window,
 ) -> std::result::Result<Fetched, String> {
+    let endpoints = google_endpoints(&account.url)?;
     let mut send = limited(
         Deadline::new(Instant::now(), SYNC_LIMIT),
         Instant::now,
         net::send,
     );
     let access_token = renew_google_token(secrets, account, &mut send)?;
-    let endpoints = google_endpoints(account);
     let mut machine = GoogleSync::new(endpoints, &account.name, &access_token, window);
     http::drive(&mut machine, &mut send).map_err(|error| error.to_string())
 }
@@ -423,7 +434,8 @@ mod tests {
     use whatsup_store::{Access, Account, AccountKind, Store};
 
     use super::{
-        Deadline, SYNC_LIMIT, apply_fetch, limit_sentence, limited, terminal_text, window,
+        Deadline, OFF_MACHINE_BASE, SYNC_LIMIT, apply_fetch, google_endpoints, limit_sentence,
+        limited, terminal_text, window,
     };
 
     /// The exact sentence a stopped fetch fails with, pinned so it cannot drift.
@@ -667,6 +679,37 @@ mod tests {
                 events: 0,
             }]
         );
+    }
+
+    #[test]
+    fn google_endpoints_are_googles_own_when_the_base_is_empty() {
+        assert_eq!(
+            google_endpoints(""),
+            Ok(whatsup_core::google::GoogleEndpoints::default())
+        );
+        assert_eq!(
+            google_endpoints("http://127.0.0.1:8080/base"),
+            Ok(whatsup_core::google::GoogleEndpoints {
+                auth: "http://127.0.0.1:8080/base/auth".to_owned(),
+                token: "http://127.0.0.1:8080/base/token".to_owned(),
+                api: "http://127.0.0.1:8080/base/calendar/v3".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_stored_base_off_this_machine_is_refused_without_naming_it() {
+        for bad in [
+            "https://evil.example/base",
+            "https://www.googleapis.com",
+            "http://example.com/base",
+        ] {
+            let error = google_endpoints(bad).unwrap_err();
+            assert_eq!(error, OFF_MACHINE_BASE, "{bad}");
+            for secret in ["evil.example", "googleapis.com", "example.com", "/base"] {
+                assert!(!error.contains(secret), "{bad}: {error}");
+            }
+        }
     }
 
     #[test]

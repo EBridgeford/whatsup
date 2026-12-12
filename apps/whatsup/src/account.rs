@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
-use whatsup_core::google::{self, GoogleEndpoints};
+use whatsup_core::google;
 use whatsup_core::http::SourceError;
 use whatsup_store::{Access, Account, AccountKind, ProfileLock, Store};
 
@@ -134,10 +134,13 @@ pub fn add_google(
     api_base: Option<String>,
     access: Access,
 ) -> Result<()> {
+    let base = api_base.unwrap_or_default();
+    // Checked before anything is read or printed: a base off this machine must never decide
+    // where the sign-in goes.
+    let endpoints = crate::sync::google_endpoints(&base)?;
     let text = std::fs::read_to_string(client_file)
         .map_err(|error| format!("cannot read {}: {error}", client_file.display()))?;
     let (client_id, client_secret) = google::parse_client_file(&text)?;
-    let endpoints = endpoints(api_base.as_deref());
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}");
@@ -208,7 +211,7 @@ pub fn add_google(
         &Account {
             name: name.to_owned(),
             kind: AccountKind::Google,
-            url: api_base.unwrap_or_default(),
+            url: base,
             username: String::new(),
             access,
             secret: secret.clone(),
@@ -220,18 +223,6 @@ pub fn add_google(
         access.as_str()
     );
     Ok(())
-}
-
-/// The endpoints for a `--api-base` override, or Google's own.
-pub fn endpoints(api_base: Option<&str>) -> GoogleEndpoints {
-    match api_base {
-        None => GoogleEndpoints::default(),
-        Some(base) => GoogleEndpoints {
-            auth: format!("{base}/auth"),
-            token: format!("{base}/token"),
-            api: format!("{base}/calendar/v3"),
-        },
-    }
 }
 
 /// Waits for one HTTP GET on the loopback listener, answers it and returns the code.
@@ -431,18 +422,5 @@ mod tests {
         )));
         assert!(refused.contains("refused"), "{refused}");
         assert!(refused.contains("state does not match"), "{refused}");
-    }
-
-    #[test]
-    fn endpoints_follow_the_api_base_override() {
-        assert_eq!(endpoints(None), GoogleEndpoints::default());
-        assert_eq!(
-            endpoints(Some("http://127.0.0.1:8080/base")),
-            GoogleEndpoints {
-                auth: "http://127.0.0.1:8080/base/auth".to_owned(),
-                token: "http://127.0.0.1:8080/base/token".to_owned(),
-                api: "http://127.0.0.1:8080/base/calendar/v3".to_owned(),
-            }
-        );
     }
 }

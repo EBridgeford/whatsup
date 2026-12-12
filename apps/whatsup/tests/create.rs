@@ -10,9 +10,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use whatsup_core::create::{self, event_id};
-use whatsup_core::event::NewEvent;
+use whatsup_core::event::{Calendar, NewEvent};
+use whatsup_core::sync::SyncPlan;
 use whatsup_core::time::parse_rfc3339;
-use whatsup_store::{Access, Account, AccountKind};
+use whatsup_store::{Access, Account, AccountKind, Store, SyncState};
 
 const QUERY_DEFAULT: &str =
     include_str!("../../../crates/whatsup-core/tests/fixtures/caldav/query_default.xml");
@@ -45,6 +46,51 @@ fn seed_google(profile: &Path, base: &str, access: Access) {
         },
     )
     .unwrap();
+}
+
+/// Puts a google account whose API base is `base` and its secret straight into a profile,
+/// and caches the one calendar a create must find there, all without any network.
+fn seed_google_at(profile: &Path, base: &str) {
+    std::fs::create_dir_all(profile.join("secrets")).unwrap();
+    std::fs::write(
+        profile.join("secrets").join("work.json"),
+        r#"{"client_id":"id.apps.example.com","client_secret":"client-secret","refresh_token":"rt-1"}"#,
+    )
+    .unwrap();
+    let lock = whatsup_store::ProfileLock::acquire(profile).unwrap();
+    whatsup_store::put_account(
+        &lock,
+        &Account {
+            name: "work".to_owned(),
+            kind: AccountKind::Google,
+            url: base.to_owned(),
+            username: String::new(),
+            access: Access::Modify,
+            secret: "file:work.json".to_owned(),
+        },
+    )
+    .unwrap();
+    let mut store = Store::open(profile).unwrap();
+    store
+        .apply_sync(
+            "work",
+            &[Calendar {
+                id: "me@example.com".to_owned(),
+                name: "Me".to_owned(),
+            }],
+            &SyncPlan {
+                upsert: Vec::new(),
+                delete: Vec::new(),
+            },
+            &SyncState {
+                account: "work".to_owned(),
+                at: 1_796_500_000,
+                ok: true,
+                message: String::new(),
+                events: 0,
+            },
+        )
+        .unwrap();
 }
 
 /// The token, calendar list and event list answers one google sync needs.
@@ -216,6 +262,24 @@ fn a_conflict_answers_exists_and_writes_nothing() {
     );
     assert_eq!(answer["sync"]["accounts"][0]["account"], "work", "{answer}");
     assert_eq!(inserts(&fake).len(), 1);
+    let (status, _answers, stderr) = mcp.finish();
+    assert!(status.success(), "stderr:\n{stderr}");
+}
+
+#[test]
+fn a_google_base_off_this_machine_is_refused_before_the_secret_or_a_request() {
+    let temp = common::Temp::new("create", "google-off-machine");
+    seed_google_at(&temp.profile(), "https://evil.example/base");
+    common::write_grant(&temp.profile(), "opencode", true);
+
+    let mut mcp = common::Mcp::start_with_client(&temp.profile(), common::NOW, "opencode");
+    let refusal = mcp.refused(json!(1), "create_event", arguments(&lunch()));
+    // The base check, not a transport failure and not a secret read.
+    assert_eq!(
+        refusal,
+        "this account's API base is not on this machine, so whatsup will not send its \
+         sign-in there; add the account again without --api-base"
+    );
     let (status, _answers, stderr) = mcp.finish();
     assert!(status.success(), "stderr:\n{stderr}");
 }

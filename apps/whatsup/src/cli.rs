@@ -48,7 +48,8 @@ COMMANDS:
   account add google NAME --client-file FILE [--access read-only|modify] [--api-base URL]
         Sign in to Google with a downloaded desktop-app client JSON and store the account.
         --access modify also asks for permission to create events there; it defaults to
-        read-only.
+        read-only. --api-base is for testing against a local stand-in and is accepted only
+        for this machine (localhost, 127.0.0.0/8 or [::1]).
   account add caldav NAME --url URL --user USER [--access read-only|modify]
         Store a CalDAV account. --url is the server's CalDAV root and is required; there is
         no default. The password is read from stdin, one line. --access defaults to
@@ -222,6 +223,18 @@ fn http_url(flag: &str, value: &str) -> Result<String, String> {
     }
 }
 
+/// One Google API base, without a trailing slash, held to [`net::api_base_refusal`].
+///
+/// The base is tighter than an ordinary outgoing URL: it must name this machine, because it
+/// decides where the account's client secret and tokens are sent.
+fn api_base_value(flag: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim_end_matches('/');
+    match net::api_base_refusal(trimmed) {
+        None => Ok(trimmed.to_owned()),
+        Some(sentence) => Err(format!("{flag}: {sentence}")),
+    }
+}
+
 /// The days of one sync window, checked against 1..=366.
 fn days_value(value: &str) -> Result<i64, String> {
     let problem =
@@ -287,7 +300,7 @@ fn google_command(name: &str, args: &[&str]) -> Result<Command, String> {
             },
             "--api-base" => match tail {
                 [value, tail @ ..] => {
-                    let url = http_url("--api-base", value)?;
+                    let url = api_base_value("--api-base", value)?;
                     if api_base.is_some() {
                         return Err("--api-base given twice".to_owned());
                     }
@@ -802,6 +815,50 @@ mod tests {
                 access: Access::ReadOnly,
             }
         );
+    }
+
+    #[test]
+    fn a_google_api_base_must_be_this_machine() {
+        let remote = parse(&[
+            "account",
+            "add",
+            "google",
+            "work",
+            "--client-file",
+            "c.json",
+            "--api-base",
+            "https://evil.example/base",
+        ])
+        .unwrap_err();
+        assert!(remote.contains("--api-base"), "{remote}");
+        assert!(remote.contains("only accepted on this machine"), "{remote}");
+        assert!(remote.contains("local stand-in"), "{remote}");
+        // The sentence names no part of the URL a person typed.
+        assert!(!remote.contains("evil.example"), "{remote}");
+        assert!(!remote.contains("/base"), "{remote}");
+
+        // A loopback base still parses, with its trailing slash trimmed.
+        assert_eq!(
+            parsed(&[
+                "account",
+                "add",
+                "google",
+                "work",
+                "--client-file",
+                "c.json",
+                "--api-base",
+                "http://127.0.0.1:8080/base/",
+            ])
+            .command,
+            Command::AccountAddGoogle {
+                name: "work".to_owned(),
+                client_file: "c.json".to_owned(),
+                api_base: Some("http://127.0.0.1:8080/base".to_owned()),
+                access: Access::ReadOnly,
+            }
+        );
+        // USAGE says what the base is for.
+        assert!(USAGE.contains("local stand-in"), "{USAGE}");
     }
 
     #[test]

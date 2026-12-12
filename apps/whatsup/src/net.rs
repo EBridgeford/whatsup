@@ -70,6 +70,29 @@ pub fn url_refusal(url: &str) -> Option<String> {
     None
 }
 
+/// The sentence refusing `url` as a Google API base, or [`None`] when it may be used.
+///
+/// The base exists only so tests can point a sign-in at a local stand-in, so it is held to
+/// [`url_refusal`]'s rule and then to this machine: a value that names any other host would
+/// decide where the client secret, the refresh token and the access token are sent.
+pub fn api_base_refusal(url: &str) -> Option<String> {
+    if let Some(refusal) = url_refusal(url) {
+        return Some(refusal);
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return Some("a URL must be an absolute http or https URL naming a host".to_owned());
+    };
+    let host = uri.host().unwrap_or_default();
+    if !is_this_machine(host) {
+        return Some(
+            "an API base other than Google's own is only accepted on this machine \
+             (localhost, 127.0.0.0/8 or [::1]); it exists for testing against a local stand-in"
+                .to_owned(),
+        );
+    }
+    None
+}
+
 /// Whether `host` addresses this machine: `localhost`, 127.0.0.0/8 or `[::1]`.
 fn is_this_machine(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
@@ -136,7 +159,7 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{send, url_refusal};
+    use super::{api_base_refusal, send, url_refusal};
     use whatsup_core::http::HttpRequest;
 
     #[test]
@@ -211,6 +234,69 @@ mod tests {
             );
             assert!(!sentence.contains("secretpw"), "{bad}: {sentence}");
             assert!(!sentence.contains("bob"), "{bad}: {sentence}");
+        }
+    }
+
+    #[test]
+    fn an_api_base_is_accepted_only_on_this_machine() {
+        for good in [
+            "http://127.0.0.1:8080/base",
+            "https://localhost/x",
+            "http://[::1]:9",
+            "https://127.8.9.1/",
+        ] {
+            assert_eq!(api_base_refusal(good), None, "{good} should be accepted");
+        }
+        for bad in [
+            "https://www.googleapis.com",
+            "https://evil.example/",
+            "https://127.0.0.1.evil.example/",
+            "https://localhost.evil.example/",
+        ] {
+            let sentence = api_base_refusal(bad).expect(bad);
+            assert!(
+                sentence.contains(
+                    "an API base other than Google's own is only accepted on this machine"
+                ),
+                "{bad}: {sentence}"
+            );
+            assert!(sentence.contains("local stand-in"), "{bad}: {sentence}");
+            assert!(!sentence.contains("evil.example"), "{bad}: {sentence}");
+        }
+    }
+
+    #[test]
+    fn an_api_base_keeps_the_url_rules_it_shares() {
+        let userinfo =
+            api_base_refusal("https://bob:hunter2@127.0.0.1/base").expect("userinfo is refused");
+        assert!(
+            userinfo.contains("must not carry a user name or password"),
+            "{userinfo}"
+        );
+        assert!(!userinfo.contains("hunter2"), "{userinfo}");
+        assert!(!userinfo.contains("bob"), "{userinfo}");
+
+        let remote = api_base_refusal("http://evil.example/base").expect("remote http is refused");
+        assert!(
+            remote.contains("plain http is only accepted for this machine"),
+            "{remote}"
+        );
+        assert!(remote.contains("https"), "{remote}");
+
+        let malformed = api_base_refusal("evil.example").expect("a bare host is refused");
+        assert!(malformed.contains("http"), "{malformed}");
+    }
+
+    #[test]
+    fn the_api_base_sentence_never_repeats_the_url() {
+        for bad in [
+            "https://evil.example/base/path",
+            "https://bob:hunter2@evil.example/base",
+        ] {
+            let sentence = api_base_refusal(bad).expect(bad);
+            for secret in ["evil.example", "/base", "path", "hunter2", "bob"] {
+                assert!(!sentence.contains(secret), "{bad}: {secret} in {sentence}");
+            }
         }
     }
 

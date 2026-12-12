@@ -86,6 +86,74 @@ fn this_machines_plain_http_is_still_accepted() {
     );
 }
 
+/// Puts a Google account whose API base is `url` and a secret into a profile.
+fn seed_google(profile: &std::path::Path, url: &str) {
+    std::fs::create_dir_all(profile.join("secrets")).unwrap();
+    std::fs::write(
+        profile.join("secrets").join("remote.json"),
+        r#"{"client_id":"id.apps.example.com","client_secret":"client-secret","refresh_token":"rt-1"}"#,
+    )
+    .unwrap();
+    let lock = whatsup_store::ProfileLock::acquire(profile).unwrap();
+    whatsup_store::put_account(
+        &lock,
+        &whatsup_store::Account {
+            name: "remote".to_owned(),
+            kind: whatsup_store::AccountKind::Google,
+            url: url.to_owned(),
+            username: String::new(),
+            access: whatsup_store::Access::ReadOnly,
+            secret: "file:remote.json".to_owned(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_stored_google_api_base_off_this_machine_fails_sync_before_any_request() {
+    let temp = common::Temp::new("transport", "google-base");
+    seed_google(&temp.profile(), "https://evil.example/base");
+
+    let sync = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
+    sync.failed();
+    assert!(
+        sync.stdout.contains("account=remote ok=false"),
+        "{}",
+        sync.stdout
+    );
+    // The refusal itself, not a DNS or connection failure a request would have produced.
+    assert!(
+        sync.stderr.contains(
+            "this account's API base is not on this machine, so whatsup will not send its \
+             sign-in there; add the account again without --api-base"
+        ),
+        "{}",
+        sync.stderr
+    );
+    assert!(!sync.stderr.contains("network:"), "{}", sync.stderr);
+    assert!(!sync.stderr.contains("connection"), "{}", sync.stderr);
+    // The sentence names no part of the stored URL.
+    assert!(!sync.stderr.contains("evil.example"), "{}", sync.stderr);
+
+    let reader = whatsup_store::Reader::open(&temp.profile()).unwrap();
+    let states = reader.sync_states().unwrap();
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0].account, "remote");
+    assert!(!states[0].ok);
+    assert!(
+        states[0]
+            .message
+            .contains("this account's API base is not on this machine"),
+        "{:?}",
+        states[0].message
+    );
+    assert!(
+        !states[0].message.contains("evil.example"),
+        "{:?}",
+        states[0].message
+    );
+}
+
 #[test]
 fn a_stored_url_that_breaks_the_rule_fails_sync_before_any_connection() {
     let temp = common::Temp::new("transport", "stored-url");
