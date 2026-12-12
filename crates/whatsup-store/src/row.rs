@@ -4,7 +4,7 @@ use rusqlite::Row;
 use whatsup_core::event::{Event, EventKey, Response, Status};
 use whatsup_core::feed::{Change, ChangeType, FeedRow};
 
-use crate::{Access, Account, AccountKind, Error};
+use crate::Error;
 
 /// The select list every event query uses, in the column order [`raw_event`] expects.
 pub(crate) const EVENT_COLUMNS: &str = "account, calendar, id, uid, title, location, \
@@ -139,43 +139,6 @@ impl RawChange {
                 event,
                 message: self.message,
             },
-        })
-    }
-}
-
-/// An account row before the enum columns are parsed.
-pub(crate) struct RawAccount {
-    name: String,
-    kind: String,
-    url: String,
-    username: String,
-    access: String,
-}
-
-/// Read an account row in `(name, kind, url, username, access)` order.
-pub(crate) fn raw_account(row: &Row<'_>) -> rusqlite::Result<RawAccount> {
-    Ok(RawAccount {
-        name: row.get(0)?,
-        kind: row.get(1)?,
-        url: row.get(2)?,
-        username: row.get(3)?,
-        access: row.get(4)?,
-    })
-}
-
-impl RawAccount {
-    /// Turn the row into an [`Account`], rejecting unknown protocol kinds and access values.
-    pub(crate) fn into_account(self) -> Result<Account, Error> {
-        let kind = AccountKind::parse(&self.kind)
-            .ok_or_else(|| Error::Invalid(format!("unknown account kind {:?}", self.kind)))?;
-        let access = Access::parse(&self.access)
-            .ok_or_else(|| Error::Invalid(format!("unknown account access {:?}", self.access)))?;
-        Ok(Account {
-            name: self.name,
-            kind,
-            url: self.url,
-            username: self.username,
-            access,
         })
     }
 }

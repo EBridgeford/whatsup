@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use common::{TempProfile, account, all_rows, calendar, event, state};
+use common::{TempProfile, all_rows, calendar, event, state};
 use rusqlite::Connection;
 use whatsup_core::event::Event;
 use whatsup_core::sync::SyncPlan;
@@ -17,7 +17,6 @@ const ME: &str = "me@example.com";
 const WORK: &str = "work@example.com";
 
 fn seed(store: &mut Store, name: &str, events: &[Event]) {
-    store.put_account(&account(name)).unwrap();
     store
         .apply_sync(
             name,
@@ -95,10 +94,6 @@ fn store_open_replaces_a_database_at_another_version() {
 
         let mut store = Store::open(tmp.path()).unwrap();
         assert!(
-            store.accounts().unwrap().is_empty(),
-            "user_version {version}: the old accounts are gone"
-        );
-        assert!(
             store.calendars().unwrap().is_empty(),
             "user_version {version}: the old calendars are gone"
         );
@@ -155,10 +150,6 @@ fn a_schema_2_database_is_replaced_and_the_reader_refuses_it() {
     assert_eq!(version_of(&tmp.db()), 2, "the reader left the stamp alone");
 
     let store = Store::open(tmp.path()).unwrap();
-    assert!(
-        store.accounts().unwrap().is_empty(),
-        "the version 2 accounts are gone"
-    );
     assert!(store.all_events().unwrap().is_empty());
     assert_eq!(version_of(&tmp.db()), whatsup_store::SCHEMA);
 }
@@ -172,10 +163,8 @@ fn store_open_drops_the_stale_write_ahead_log() {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
-         CREATE TABLE accounts (
-             name TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
-             url TEXT NOT NULL, username TEXT NOT NULL);
-         INSERT INTO accounts VALUES('ghost@example.com', 'google', '', '');
+         CREATE TABLE ghost (name TEXT PRIMARY KEY NOT NULL);
+         INSERT INTO ghost VALUES('ghost@example.com');
          PRAGMA user_version = {};",
         SCHEMA + 1
     ))
@@ -190,10 +179,15 @@ fn store_open_drops_the_stale_write_ahead_log() {
     std::mem::forget(conn);
 
     let mut store = Store::open(tmp.path()).unwrap();
-    assert!(store.accounts().unwrap().is_empty(), "the WAL was replayed");
+    assert!(
+        store.calendars().unwrap().is_empty(),
+        "the WAL was replayed"
+    );
     assert_eq!(version_of(&tmp.db()), SCHEMA);
-    store.put_account(&account(ME)).unwrap();
-    assert_eq!(store.accounts().unwrap(), vec![account(ME)]);
+    store
+        .record_sync(&state(ME, 1, true, "", 0))
+        .expect("a fresh database accepts writes");
+    assert_eq!(store.sync_states().unwrap().len(), 1);
 }
 
 #[test]
@@ -221,7 +215,7 @@ fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
                 );
                 // A different build's database, and what the refusal promises happens next.
                 let expected = format!(
-                    "the database at {} was written by a different whatsup build; the next `whatsup` command that writes (for example `whatsup sync`) replaces it with an empty one, after which every account must be added again",
+                    "the database at {} was written by a different whatsup build; the next `whatsup sync` replaces it and fetches everything again (accounts are kept; change-feed cursors start over)",
                     tmp.path().display()
                 );
                 assert_eq!(
@@ -264,7 +258,6 @@ fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
 fn prune_removes_only_events_that_ended_before_the_cutoff() {
     let tmp = TempProfile::new("admin-prune");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     let events = vec![
         event(ME, "c", "old", 100, 200),
         event(ME, "c", "zero-old", 350, 350),
@@ -293,9 +286,8 @@ fn prune_removes_only_events_that_ended_before_the_cutoff() {
         .collect::<Vec<_>>();
     assert_eq!(remaining, vec!["at-cutoff".to_owned(), "new".to_owned()]);
 
-    // Untouched: calendars, accounts, sync state, and nothing left to prune.
+    // Untouched: calendars, sync state, and nothing left to prune.
     assert_eq!(store.calendars().unwrap().len(), 1);
-    assert_eq!(store.accounts().unwrap().len(), 1);
     assert_eq!(store.sync_states().unwrap().len(), 1);
     assert_eq!(
         store.prune(400, 0).unwrap(),
@@ -307,7 +299,7 @@ fn prune_removes_only_events_that_ended_before_the_cutoff() {
 }
 
 #[test]
-fn remove_account_removes_everything_for_that_account_only() {
+fn remove_account_forgets_the_cache_of_that_account_only() {
     let tmp = TempProfile::new("admin-remove");
     let mut store = Store::open(tmp.path()).unwrap();
     seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)]);
@@ -316,14 +308,13 @@ fn remove_account_removes_everything_for_that_account_only() {
 
     assert!(
         store.remove_account(ME, 300).unwrap(),
-        "the account existed"
+        "the account had cached rows"
     );
     assert!(
         !store.remove_account(ME, 400).unwrap(),
-        "a second removal reports nothing to do"
+        "a second removal finds no cached rows and appends nothing"
     );
 
-    assert_eq!(store.accounts().unwrap(), vec![account(WORK)]);
     assert_eq!(
         store.all_events().unwrap(),
         vec![event(WORK, "c", "1", 100, 200)]
@@ -337,10 +328,9 @@ fn remove_account_removes_everything_for_that_account_only() {
         vec![state(WORK, 1, true, "ok", 1)]
     );
 
-    // The removed account's rows are gone from every table; the feed keeps its history.
+    // The removed account's rows are gone from every cache table; the feed keeps its history.
     let conn = Connection::open(tmp.db()).unwrap();
     for (table, column) in [
-        ("accounts", "name"),
         ("calendars", "account"),
         ("events", "account"),
         ("sync_state", "account"),

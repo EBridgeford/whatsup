@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempProfile, account, calendar, event, state};
+use common::{TempProfile, calendar, event, state};
 use whatsup_core::event::{Event, EventKey, Response, Status};
 use whatsup_core::sync::SyncPlan;
 use whatsup_store::Store;
@@ -14,7 +14,6 @@ fn store_with(
     calendars: &[whatsup_core::event::Calendar],
 ) -> Store {
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account("me@example.com")).unwrap();
     store
         .apply_sync(
             "me@example.com",
@@ -63,7 +62,6 @@ fn every_event_field_round_trips() {
         store.calendars().unwrap(),
         vec![("me@example.com".to_owned(), family)]
     );
-    assert_eq!(store.accounts().unwrap(), vec![account("me@example.com")]);
 }
 
 #[test]

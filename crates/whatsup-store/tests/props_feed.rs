@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TempProfile, account, all_rows, state};
+use common::{TempProfile, all_rows, state};
 use tear_pbt::prelude::*;
 use whatsup_core::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
 use whatsup_core::feed;
@@ -91,8 +91,6 @@ fn the_feed_replays_into_the_stored_events() {
         |_cx, steps| {
             let tmp = TempProfile::new("props-feed");
             let mut store = Store::open(tmp.path()).unwrap();
-            store.put_account(&account("a")).unwrap();
-            store.put_account(&account("b")).unwrap();
             let mut at = 0i64;
 
             for step in steps {

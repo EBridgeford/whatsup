@@ -3,9 +3,7 @@
 
 mod common;
 
-use common::{
-    TempProfile, account, all_changes, all_rows, calendar, event, key, page, state, titled,
-};
+use common::{TempProfile, all_changes, all_rows, calendar, event, key, page, state, titled};
 use rusqlite::Connection;
 use whatsup_core::event::{Fetched, Window};
 use whatsup_core::feed::{self, ChangeType, CursorError};
@@ -18,7 +16,6 @@ const WORK: &str = "work@example.com";
 /// A store with one account and one calendar holding `events`, synced at `at`.
 fn seeded(tmp: &TempProfile, name: &str, events: &[whatsup_core::event::Event], at: i64) -> Store {
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(name)).unwrap();
     store
         .apply_sync(
             name,
@@ -181,7 +178,6 @@ fn pruning_past_events_appends_no_feed_row() {
 fn retention_expires_old_cursors_and_never_reuses_a_sequence_number() {
     let tmp = TempProfile::new("feed-retention");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     for (id, at) in [("1", 100), ("2", 200), ("3", 300)] {
         store
             .apply_sync(
@@ -313,7 +309,6 @@ fn a_recreated_database_refuses_the_cursors_of_the_old_one() {
     ));
 
     // The old cursor stays refused once the new database has rows of its own.
-    store.put_account(&account(ME)).unwrap();
     store
         .apply_sync(
             ME,
@@ -336,7 +331,6 @@ fn a_recreated_database_refuses_the_cursors_of_the_old_one() {
 fn account_trouble_and_recovery_appear_only_on_transitions() {
     let tmp = TempProfile::new("feed-transitions");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
 
     store
         .record_sync(&state(ME, 10, false, "the server is down", 0))
@@ -400,8 +394,6 @@ fn account_trouble_and_recovery_appear_only_on_transitions() {
 fn remove_account_appends_exactly_one_row_and_fold_agrees() {
     let tmp = TempProfile::new("feed-remove-account");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
-    store.put_account(&account(WORK)).unwrap();
     store
         .apply_sync(
             ME,
@@ -453,8 +445,6 @@ fn remove_account_appends_exactly_one_row_and_fold_agrees() {
 fn filters_paging_and_the_empty_page_cursor() {
     let tmp = TempProfile::new("feed-filters");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
-    store.put_account(&account(WORK)).unwrap();
     store
         .apply_sync(
             ME,

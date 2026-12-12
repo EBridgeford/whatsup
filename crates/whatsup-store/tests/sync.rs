@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempProfile, account, calendar, event, key, state, titled};
+use common::{TempProfile, calendar, event, key, state, titled};
 use rusqlite::Connection;
 use whatsup_core::sync::SyncPlan;
 use whatsup_store::{Error, Store};
@@ -14,7 +14,6 @@ const ME: &str = "me@example.com";
 fn apply_sync_replaces_the_calendar_list_and_its_events() {
     let tmp = TempProfile::new("sync-replace");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
 
     let work = calendar("work", "Work");
     let home = calendar("home", "Home");
@@ -62,7 +61,6 @@ fn apply_sync_replaces_the_calendar_list_and_its_events() {
 fn deletes_are_applied_before_upserts() {
     let tmp = TempProfile::new("sync-delete-then-upsert");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
 
     let old = titled(ME, "c", "same", 1_000, 2_000, "old title");
     store
@@ -100,7 +98,6 @@ fn apply_sync_is_atomic() {
     let first = event(ME, "work", "1", 1_000, 2_000);
     {
         let mut store = Store::open(tmp.path()).unwrap();
-        store.put_account(&account(ME)).unwrap();
         store
             .apply_sync(
                 ME,
@@ -180,7 +177,6 @@ fn apply_sync_is_atomic() {
 fn record_sync_replaces_the_state() {
     let tmp = TempProfile::new("sync-record");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
 
     store
         .record_sync(&state(ME, 1, false, "network is down", 0))
@@ -202,8 +198,6 @@ fn record_sync_replaces_the_state() {
 fn apply_sync_keeps_other_accounts_untouched() {
     let tmp = TempProfile::new("sync-other-account");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
-    store.put_account(&account("work@example.com")).unwrap();
 
     let mine = event(ME, "c", "1", 1_000, 2_000);
     let theirs = event("work@example.com", "c", "1", 1_000, 2_000);

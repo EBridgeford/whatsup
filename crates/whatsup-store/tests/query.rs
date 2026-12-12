@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TempProfile, account, calendar, event, state, titled};
+use common::{TempProfile, calendar, event, state, titled};
 use whatsup_core::event::Event;
 use whatsup_core::sync::SyncPlan;
 use whatsup_store::Store;
@@ -13,7 +13,6 @@ const ME: &str = "me@example.com";
 fn seeded(test: &str, events: &[Event]) -> (TempProfile, Store) {
     let tmp = TempProfile::new(test);
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     store
         .apply_sync(
             ME,

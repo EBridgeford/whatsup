@@ -47,6 +47,23 @@ impl TempProfile {
         self.profile.join(whatsup_store::DB_FILE)
     }
 
+    /// The accounts file inside the profile.
+    pub fn accounts(&self) -> PathBuf {
+        self.profile.join(whatsup_store::ACCOUNTS_FILE)
+    }
+
+    /// Entry names directly inside the profile, sorted. Nothing when it does not exist.
+    pub fn profile_entries(&self) -> Vec<String> {
+        let mut names = match fs::read_dir(&self.profile) {
+            Ok(entries) => entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
     /// Entry names directly inside the base directory.
     pub fn entries(&self) -> Vec<String> {
         let mut names = fs::read_dir(&self.base)
@@ -64,7 +81,7 @@ impl Drop for TempProfile {
     }
 }
 
-/// A plain read-only Google account.
+/// A plain read-only Google account, with the secret reference an added account would get.
 pub fn account(name: &str) -> Account {
     Account {
         name: name.to_owned(),
@@ -72,6 +89,7 @@ pub fn account(name: &str) -> Account {
         url: String::new(),
         username: name.to_owned(),
         access: Access::ReadOnly,
+        secret: format!("file:{name}.json"),
     }
 }
 
@@ -83,6 +101,7 @@ pub fn caldav_account(name: &str, url: &str) -> Account {
         url: url.to_owned(),
         username: name.to_owned(),
         access: Access::ReadOnly,
+        secret: format!("file:{name}.json"),
     }
 }
 

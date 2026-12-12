@@ -7,6 +7,10 @@
 //!
 //! A consumer follows the feed by keeping the cursor [`Reader::changes`] hands it: the store
 //! keeps the ordered changes and no per-consumer state, so nothing has to be marked as read.
+//!
+//! Accounts are not in the database: they live in the profile's [`ACCOUNTS_FILE`], so replacing
+//! the cache costs a re-sync and never the account list. This module owns that file; see
+//! [`load_accounts`], [`put_account`] and [`drop_account`].
 
 use std::ops::Deref;
 use std::path::Path;
@@ -17,8 +21,14 @@ use whatsup_core::event::{Calendar, Event, EventKey};
 use whatsup_core::feed::{self, Change, ChangeType, Cursor, CursorError, FeedRow};
 use whatsup_core::sync::SyncPlan;
 
+mod accounts;
 mod row;
 mod schema;
+
+pub use accounts::{
+    ACCOUNTS_FILE, Access, Account, AccountKind, drop_account, load_accounts, parse_accounts,
+    put_account, render_accounts,
+};
 
 /// The schema version this build writes (`PRAGMA user_version`).
 pub const SCHEMA: i32 = 3;
@@ -34,7 +44,7 @@ pub enum Error {
     #[error("no whatsup profile at {0}; run `whatsup sync` first")]
     Missing(String),
     #[error(
-        "the database at {0} was written by a different whatsup build; the next `whatsup` command that writes (for example `whatsup sync`) replaces it with an empty one, after which every account must be added again"
+        "the database at {0} was written by a different whatsup build; the next `whatsup sync` replaces it and fetches everything again (accounts are kept; change-feed cursors start over)"
     )]
     Schema(String),
     #[error("profile I/O: {0}")]
@@ -43,66 +53,6 @@ pub enum Error {
     Sql(#[from] rusqlite::Error),
     #[error("{0}")]
     Invalid(String),
-}
-
-/// Which protocol an account speaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AccountKind {
-    Google,
-    Caldav,
-}
-
-impl AccountKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AccountKind::Google => "google",
-            AccountKind::Caldav => "caldav",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "google" => Some(AccountKind::Google),
-            "caldav" => Some(AccountKind::Caldav),
-            _ => None,
-        }
-    }
-}
-
-/// What this build may do with an account's calendars.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// Read the account's calendars and events; never change anything upstream.
-    ReadOnly,
-    /// Read, and also create events upstream.
-    Modify,
-}
-
-impl Access {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Access::ReadOnly => "read-only",
-            Access::Modify => "modify",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "read-only" => Some(Access::ReadOnly),
-            "modify" => Some(Access::Modify),
-            _ => None,
-        }
-    }
-}
-
-/// One configured account.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Account {
-    pub name: String,
-    pub kind: AccountKind,
-    pub url: String,
-    pub username: String,
-    pub access: Access,
 }
 
 /// The outcome of the last sync attempt for one account.
@@ -152,18 +102,6 @@ impl Reader {
             return Err(Error::Schema(profile.display().to_string()));
         }
         Ok(Reader { conn })
-    }
-
-    /// Every account, ordered by name.
-    pub fn accounts(&self) -> Result<Vec<Account>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name, kind, url, username, access FROM accounts ORDER BY name")?;
-        let rows = stmt.query_map([], row::raw_account)?;
-        let raws = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        raws.into_iter()
-            .map(row::RawAccount::into_account)
-            .collect::<Result<Vec<Account>, Error>>()
     }
 
     /// Every known calendar as `(account, calendar)`, ordered by `(account, id)`.
@@ -423,40 +361,24 @@ impl Store {
         &self.reader
     }
 
-    /// Insert or replace the account with this name.
-    pub fn put_account(&mut self, account: &Account) -> Result<(), Error> {
-        self.conn.execute(
-            "INSERT INTO accounts(name, kind, url, username, access) \
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(name) DO UPDATE SET
-                 kind = excluded.kind, url = excluded.url, username = excluded.username,
-                 access = excluded.access",
-            params![
-                account.name,
-                account.kind.as_str(),
-                account.url,
-                account.username,
-                account.access.as_str()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Remove an account and every row belonging to it, and append an `account.removed` change.
-    /// Returns whether the account existed; a name that was not known appends nothing.
+    /// Forget an account's cache: its calendars, events and sync state, in one transaction.
+    ///
+    /// The accounts file is not touched; this is the cache half of removing an account. When the
+    /// account had no cached rows nothing is deleted and nothing is appended. Otherwise one
+    /// `account.removed` change is appended and `true` is returned.
     pub fn remove_account(&mut self, name: &str, at: i64) -> Result<bool, Error> {
         let tx = self.conn.transaction()?;
-        let existed = tx.execute("DELETE FROM accounts WHERE name = ?1", params![name])? > 0;
-        if !existed {
-            tx.commit()?;
-            return Ok(false);
-        }
+        let mut cached = 0;
         for sql in [
             "DELETE FROM events WHERE account = ?1",
             "DELETE FROM calendars WHERE account = ?1",
             "DELETE FROM sync_state WHERE account = ?1",
         ] {
-            tx.execute(sql, params![name])?;
+            cached += tx.execute(sql, params![name])?;
+        }
+        if cached == 0 {
+            tx.commit()?;
+            return Ok(false);
         }
         append_change(
             &tx,
@@ -751,25 +673,13 @@ mod tests {
         }
     }
 
-    fn account(name: &str) -> Account {
-        Account {
-            name: name.to_owned(),
-            kind: AccountKind::Google,
-            url: String::new(),
-            username: name.to_owned(),
-            access: crate::Access::ReadOnly,
-        }
-    }
-
     #[test]
     fn reader_connection_rejects_writes() {
         let temp = Temp::new("unit-read-only");
         let mut store = Store::open(&temp.profile()).unwrap();
-        store.put_account(&account("me@example.com")).unwrap();
 
         for sql in [
-            "INSERT INTO accounts(name, kind, url, username) \
-             VALUES('other@example.com', 'google', '', '')",
+            "INSERT INTO calendars(account, id, name) VALUES('me@example.com', 'c', 'C')",
             "INSERT INTO changes(at, type, account, message) \
              VALUES(0, 'account.removed', 'other@example.com', '')",
             "UPDATE meta SET value = 'fedcba9876543210' WHERE key = 'feed'",
@@ -782,7 +692,15 @@ mod tests {
         }
 
         // The writer itself is unharmed.
-        store.put_account(&account("other@example.com")).unwrap();
-        assert_eq!(store.accounts().unwrap().len(), 2);
+        store
+            .record_sync(&SyncState {
+                account: "me@example.com".to_owned(),
+                at: 1,
+                ok: true,
+                message: String::new(),
+                events: 0,
+            })
+            .unwrap();
+        assert_eq!(store.sync_states().unwrap().len(), 1);
     }
 }

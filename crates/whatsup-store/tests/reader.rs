@@ -5,9 +5,9 @@ mod common;
 
 use std::fs;
 
-use common::{TempProfile, account, calendar, event, state};
+use common::{TempProfile, calendar, event, state};
 use whatsup_core::sync::SyncPlan;
-use whatsup_store::{AccountKind, Error, Reader, Store};
+use whatsup_store::{Error, Reader, Store};
 
 const ME: &str = "me@example.com";
 
@@ -41,7 +41,6 @@ fn reader_on_a_missing_profile_returns_missing_and_creates_nothing() {
 fn reader_sees_committed_writes_from_an_open_store() {
     let tmp = TempProfile::new("reader-concurrent");
     let mut store = Store::open(tmp.path()).unwrap();
-    store.put_account(&account(ME)).unwrap();
     let first = event(ME, "c", "1", 1_000, 2_000);
     store
         .apply_sync(
@@ -91,7 +90,6 @@ fn reader_of_a_reopened_profile_reads_the_same_data() {
     let tmp = TempProfile::new("reader-reopen");
     {
         let mut store = Store::open(tmp.path()).unwrap();
-        store.put_account(&account(ME)).unwrap();
         store
             .apply_sync(
                 ME,
@@ -106,8 +104,6 @@ fn reader_of_a_reopened_profile_reads_the_same_data() {
     }
 
     let reader = Reader::open(tmp.path()).unwrap();
-    assert_eq!(reader.accounts().unwrap().len(), 1);
-    assert_eq!(reader.accounts().unwrap()[0].kind, AccountKind::Google);
     assert_eq!(
         reader.all_events().unwrap(),
         vec![event(ME, "c", "1", 10, 20)]

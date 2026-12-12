@@ -14,20 +14,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The whole schema, created once in a fresh database.
 ///
+/// There is no accounts table: accounts live in the profile's accounts file, so a replaced cache
+/// never costs the account list.
+///
 /// `changes` is the durable change feed: `seq` is `AUTOINCREMENT` so a sequence number is
 /// never handed out twice, even after retention dropped rows. The event columns are `NULL` for
 /// `account.*` rows, and `event_json` holds the event as the core type serialises it.
 /// `meta` carries the database's feed id (16 lowercase hex characters, random, generated here
 /// so a recreated database has a new one) and how far retention has dropped the feed.
 pub(crate) const DDL: &str = r#"
-CREATE TABLE accounts (
-    name     TEXT PRIMARY KEY NOT NULL,
-    kind     TEXT NOT NULL,
-    url      TEXT NOT NULL,
-    username TEXT NOT NULL,
-    access   TEXT NOT NULL
-);
-
 CREATE TABLE calendars (
     account TEXT NOT NULL,
     id      TEXT NOT NULL,
