@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -19,8 +19,6 @@ pub const CLIENTS_FILE: &str = "agent-clients.json";
 
 /// The file's own mode: only its owner may read who may write.
 const FILE_MODE: u32 = 0o600;
-/// The profile directory's mode.
-const DIR_MODE: u32 = 0o700;
 
 /// The refusal of a write when the server was started without `--client`.
 pub const NO_CLIENT_REFUSAL: &str = "Creating events is off: this server was started without --client, so no grant applies to it. A person can turn it on by registering the server as `whatsup mcp --client NAME` and running `whatsup agents allow NAME` in a terminal.";
@@ -183,13 +181,11 @@ fn set_grant(profile: &Path, client: &str, write: bool) -> Result<(), String> {
     write_file(profile, &render_grants(&grants)?)
 }
 
-/// Writes the grants file atomically, mode 0600, creating the profile directory 0700.
+/// Writes the grants file atomically, mode 0600, creating or tightening the profile directory
+/// to 0700.
 fn write_file(profile: &Path, text: &str) -> Result<(), String> {
     let path: PathBuf = profile.join(CLIENTS_FILE);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(DIR_MODE)
-        .create(profile)
+    whatsup_store::secure_profile_dir(profile)
         .map_err(|error| format!("cannot create {}: {error}", profile.display()))?;
     let mut temporary = path.clone().into_os_string();
     temporary.push(".new");
@@ -325,7 +321,7 @@ mod tests {
         set_grant(&profile, "opencode", true).unwrap();
         assert_eq!(
             fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
-            DIR_MODE
+            0o700
         );
         let file = profile.join(CLIENTS_FILE);
         assert_eq!(

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::SystemTime;
 
-use common::{Temp, accounts_only, query, run, run_with, seeded, snapshot};
+use common::{Temp, accounts_only, modes, query, run, run_with, seeded, snapshot};
 
 /// Every command, in both output forms.
 const COMMANDS: &[&[&str]] = &[
@@ -154,13 +154,30 @@ fn every_command_leaves_a_quiescent_profile_untouched() {
     let before = snapshot(&temp.profile());
     assert!(before.contains_key(whatsup_store::DB_FILE));
     assert!(before.contains_key(whatsup_store::ACCOUNTS_FILE));
+    // The fixture is as private as a write path leaves a profile.
+    let modes_before = modes(&temp.profile());
+    assert_eq!(modes_before["."], 0o700, "the profile is shared");
+    assert_eq!(modes_before[whatsup_store::DB_FILE], 0o600);
+    assert_eq!(modes_before[whatsup_store::ACCOUNTS_FILE], 0o600);
+
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
     assert_accounts_untouched(&before, &snapshot(&temp.profile()));
+    // Reading never chmods, a database companion SQLite rewrites included.
+    assert_eq!(
+        modes(&temp.profile()),
+        modes_before,
+        "reading changed a mode"
+    );
     // A second pass proves the outcome is stable, not a one-off warm-up.
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
     assert_accounts_untouched(&before, &snapshot(&temp.profile()));
+    assert_eq!(
+        modes(&temp.profile()),
+        modes_before,
+        "reading changed a mode"
+    );
 }
 
 #[test]
@@ -175,15 +192,22 @@ fn every_command_leaves_an_open_profile_untouched() {
         "the handle is live"
     );
     let before = snapshot(&temp.profile());
+    let modes_before = modes(&temp.profile());
     execute_all(&temp);
     assert_unchanged(&before, &snapshot(&temp.profile()));
     assert_accounts_untouched(&before, &snapshot(&temp.profile()));
+    assert_eq!(
+        modes(&temp.profile()),
+        modes_before,
+        "reading changed a mode"
+    );
 }
 
 #[test]
 fn accounts_reads_the_accounts_file_without_a_database() {
     let temp = accounts_only("read-only-accounts-only");
     let before = snapshot(&temp.profile());
+    let modes_before = modes(&temp.profile());
     assert!(before.contains_key(whatsup_store::ACCOUNTS_FILE));
     assert!(!before.contains_key(whatsup_store::DB_FILE));
 
@@ -196,6 +220,11 @@ fn accounts_reads_the_accounts_file_without_a_database() {
     let after = snapshot(&temp.profile());
     assert_unchanged(&before, &after);
     assert_accounts_untouched(&before, &after);
+    assert_eq!(
+        modes(&temp.profile()),
+        modes_before,
+        "reading changed a mode"
+    );
     assert!(
         !temp.profile().join(whatsup_store::DB_FILE).exists(),
         "listing accounts created a database"

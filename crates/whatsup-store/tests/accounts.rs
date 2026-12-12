@@ -67,15 +67,31 @@ fn a_missing_file_is_no_accounts_and_nothing_is_created() {
     assert!(!tmp.path().exists(), "load_accounts created the profile");
     assert!(tmp.entries().is_empty(), "{:?}", tmp.entries());
 
-    // An existing profile without the file is empty too, and stays that way.
+    // An existing profile without the file is empty too, and stays that way, its mode
+    // included: reading never tightens.
     let tmp = TempProfile::new("accounts-missing-file");
     fs::create_dir_all(tmp.path()).unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(load_accounts(tmp.path()).unwrap(), Vec::new());
     assert!(
         tmp.profile_entries().is_empty(),
         "{:?}",
         tmp.profile_entries()
     );
+    let mode = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "reading changed the profile directory mode");
+}
+
+/// A profile a first writer left `0755` is tightened by the next accounts write.
+#[test]
+fn put_account_tightens_a_wider_profile_directory() {
+    let tmp = TempProfile::new("accounts-put-tighten");
+    fs::create_dir_all(tmp.path()).unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    put_account(tmp.path(), &account(ME)).unwrap();
+    let dir = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir, 0o700, "profile directory mode is {dir:o}");
 }
 
 #[test]

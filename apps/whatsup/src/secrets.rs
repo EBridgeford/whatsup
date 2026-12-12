@@ -24,12 +24,14 @@ pub struct GoogleSecret {
 
 /// The secret directory of one profile.
 pub struct Secrets {
+    profile: PathBuf,
     dir: PathBuf,
 }
 
 impl Secrets {
     pub fn new(profile: &Path) -> Secrets {
         Secrets {
+            profile: profile.to_path_buf(),
             dir: profile.join("secrets"),
         }
     }
@@ -73,8 +75,13 @@ impl Secrets {
     }
 
     /// Writes one secret atomically, mode 0600 in a mode 0700 directory.
+    ///
+    /// This is the first writer a new profile usually sees, so it is also where the profile
+    /// directory itself is created or tightened to 0700.
     pub fn write(&self, reference: &str, value: &Value) -> Result<(), String> {
         let target = self.path(reference)?;
+        whatsup_store::secure_profile_dir(&self.profile)
+            .map_err(|error| format!("cannot create {}: {error}", self.profile.display()))?;
         fs::create_dir_all(&self.dir)
             .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))

@@ -38,6 +38,29 @@ pub const DB_FILE: &str = "whatsup.sqlite";
 /// How long a connection waits for a lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The profile directory's mode: only its owner may read the cache, the accounts and the grants.
+const DIR_MODE: u32 = 0o700;
+
+/// The database file's mode. SQLite gives its `-wal`/`-shm` companions the same mode.
+const DB_MODE: u32 = 0o600;
+
+/// Create the profile directory if it is missing and leave it mode 0700.
+///
+/// Every write path of this build calls this before its first write. Whoever creates the
+/// directory first decides its mode, so a later `DirBuilder` naming 0700 cannot fix a
+/// directory that already exists with a wider mode; the `set_permissions` after the create
+/// is what tightens one — a first writer used to leave `0755` behind, and the cache it then
+/// fills stays readable to every local user until it is tightened here.
+pub fn secure_profile_dir(profile: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(profile)?;
+    std::fs::set_permissions(profile, std::fs::Permissions::from_mode(DIR_MODE))
+}
+
 /// Everything that can go wrong talking to a profile.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -326,32 +349,30 @@ pub struct Store {
 impl Store {
     /// Open (creating if needed) the profile at `profile`.
     ///
-    /// The directory is created with mode 0700. A database that is not stamped with exactly
-    /// [`SCHEMA`] — older, newer, or never written — is deleted along with its `-wal`/`-shm`
-    /// companions and created anew: there are no migrations, and deleting the profile and
+    /// The directory is created, or is tightened, to mode 0700, and the database file is
+    /// mode 0600 (its `-wal`/`-shm` companions inherit that mode). A database that is not
+    /// stamped with exactly [`SCHEMA`] — older, newer, or never written — is deleted along
+    /// with its `-wal`/`-shm` companions and created anew: there are no migrations, and
+    /// deleting the profile and
     /// syncing again is the way across a schema change. A database at [`SCHEMA`] is opened as
     /// it is, without any DDL. The connection uses WAL, `synchronous=FULL`, foreign keys and a
     /// 5 second busy timeout.
     pub fn open(profile: &Path) -> Result<Store, Error> {
-        use std::os::unix::fs::DirBuilderExt;
-
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(profile)?;
+        secure_profile_dir(profile)?;
         let db = profile.join(DB_FILE);
-        let mut conn = Connection::open(&db)?;
+        let mut conn = open_database(&db)?;
         // A missing database is created empty here too, so this one test covers it as well.
         let stale = schema::version(&conn)? != SCHEMA;
         if stale {
             drop(conn);
             remove_db_files(&db)?;
-            conn = Connection::open(&db)?;
+            conn = open_database(&db)?;
         }
         schema::configure(&conn)?;
         if stale {
             schema::create(&conn)?;
         }
+        secure_db_companions(&db)?;
         let reader = Reader::open(profile)?;
         Ok(Store { conn, reader })
     }
@@ -539,6 +560,41 @@ impl Deref for Store {
     fn deref(&self) -> &Reader {
         &self.reader
     }
+}
+
+/// Open the database file, creating it mode 0600 and tightening one a wider mode is on.
+fn open_database(db: &Path) -> Result<Connection, Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // Created here rather than by SQLite, so the file never exists with the default mode.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(DB_MODE)
+        .open(db)?;
+    drop(file);
+    std::fs::set_permissions(db, std::fs::Permissions::from_mode(DB_MODE))?;
+    Ok(Connection::open(db)?)
+}
+
+/// Put the database's mode on the `-wal`/`-shm` companions that exist, ignoring absent ones.
+///
+/// SQLite copies the main database's mode onto the companions it creates, so this only has
+/// work to do for companions an earlier build left wider.
+fn secure_db_companions(db: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for suffix in ["-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::set_permissions(Path::new(&path), std::fs::Permissions::from_mode(DB_MODE)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(())
 }
 
 /// Delete the database file and its `-wal`/`-shm` companions, ignoring absent ones.

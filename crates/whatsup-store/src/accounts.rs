@@ -16,8 +16,6 @@ pub const ACCOUNTS_FILE: &str = "accounts.json";
 
 /// The file's own mode: only its owner may read the account list.
 const FILE_MODE: u32 = 0o600;
-/// The profile directory's mode, shared with the database.
-const DIR_MODE: u32 = 0o700;
 
 /// Which protocol an account speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -251,7 +249,7 @@ pub fn load_accounts(profile: &Path) -> Result<Vec<Account>, Error> {
 /// Insert `account` into the profile's accounts, replacing the one of the same name.
 ///
 /// The write is atomic (a fresh file is synced and renamed over the old one), the file is mode
-/// 0600 and the profile directory, if missing, is created 0700.
+/// 0600 and the profile directory is created, or is tightened, to 0700.
 pub fn put_account(profile: &Path, account: &Account) -> Result<(), Error> {
     let mut accounts = load_accounts(profile)?;
     match accounts
@@ -280,23 +278,21 @@ pub fn drop_account(profile: &Path, name: &str) -> Result<Option<Account>, Error
 /// Render and atomically replace the accounts file.
 fn write_accounts(profile: &Path, accounts: &[Account]) -> Result<(), Error> {
     let path = profile.join(ACCOUNTS_FILE);
-    write_atomically(profile, &path, &render_accounts(accounts)).map_err(|err| {
-        Error::Invalid(format!(
-            "{}: the accounts file could not be written: {err}",
-            path.display()
-        ))
-    })
+    crate::secure_profile_dir(profile)
+        .and_then(|()| write_atomically(&path, &render_accounts(accounts)))
+        .map_err(|err| {
+            Error::Invalid(format!(
+                "{}: the accounts file could not be written: {err}",
+                path.display()
+            ))
+        })
 }
 
 /// Write `text` to `path` through a synced 0600 sibling, then rename it into place.
-fn write_atomically(profile: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(DIR_MODE)
-        .create(profile)?;
     let mut temp_name = path.as_os_str().to_owned();
     temp_name.push(".new");
     let temp = PathBuf::from(temp_name);

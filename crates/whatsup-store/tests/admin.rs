@@ -30,17 +30,88 @@ fn seed(store: &mut Store, name: &str, events: &[Event]) {
         .unwrap();
 }
 
+/// The permission bits of `path`.
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 #[test]
 fn the_profile_directory_is_private() {
     let tmp = TempProfile::new("admin-perms");
     let inner = tmp.path().join("nested");
     let store = Store::open(&inner).unwrap();
 
-    let mode = fs::metadata(&inner).unwrap().permissions().mode() & 0o777;
+    let mode = mode_of(&inner);
     assert_eq!(mode, 0o700, "profile directory mode is {mode:o}");
+    assert_eq!(
+        mode_of(&inner.join(DB_FILE)),
+        0o600,
+        "the database is private"
+    );
     assert!(inner.join(DB_FILE).is_file());
     assert!(tmp.path().exists(), "parents are created too");
     drop(store);
+}
+
+/// A first writer used to leave the profile `0755` and the database `0644`; the writer that
+/// opens a profile afterwards tightens both, and SQLite's companions follow the database.
+#[test]
+fn store_open_tightens_a_wider_profile_and_database_and_its_companions() {
+    let tmp = TempProfile::new("admin-perms-tighten");
+    drop(Store::open(tmp.path()).unwrap());
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(tmp.db(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(mode_of(tmp.path()), 0o755, "the fixture starts wide");
+    assert_eq!(mode_of(&tmp.db()), 0o644, "the fixture starts wide");
+
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert_eq!(
+        mode_of(tmp.path()),
+        0o700,
+        "the profile directory stays shared"
+    );
+    assert_eq!(mode_of(&tmp.db()), 0o600, "the database stays shared");
+    // A write leaves the WAL and its index behind, both as private as the database.
+    store.record_sync(&state(ME, 1, true, "", 0)).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let path = sibling(&tmp.db(), suffix);
+        assert!(path.exists(), "a live WAL store has no {suffix} file");
+        let mode = mode_of(&path);
+        assert_eq!(mode, 0o600, "{suffix} mode is {mode:o}");
+    }
+}
+
+/// Reading never creates and never tightens: a reader on a wide profile leaves it wide.
+#[test]
+fn reading_never_creates_or_tightens_a_profile() {
+    let tmp = TempProfile::new("admin-perms-reader");
+    drop(Store::open(tmp.path()).unwrap());
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(tmp.db(), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let reader = whatsup_store::Reader::open(tmp.path()).unwrap();
+    assert!(reader.all_events().unwrap().is_empty());
+    assert_eq!(
+        mode_of(tmp.path()),
+        0o755,
+        "the reader tightened the profile"
+    );
+    assert_eq!(
+        mode_of(&tmp.db()),
+        0o644,
+        "the reader tightened the database"
+    );
+    drop(reader);
+
+    assert_eq!(
+        whatsup_store::load_accounts(tmp.path()).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        mode_of(tmp.path()),
+        0o755,
+        "load_accounts tightened the profile"
+    );
 }
 
 /// The database file's `-wal`/`-shm` sibling.

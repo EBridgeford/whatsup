@@ -417,6 +417,28 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, (u64, u64, SystemTime)> {
     files
 }
 
+/// The permission bits of the profile directory and of every file directly inside it,
+/// keyed by name (the directory itself is `".`").
+pub fn modes(root: &Path) -> BTreeMap<String, u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut modes = BTreeMap::new();
+    let dir = fs::metadata(root).unwrap();
+    modes.insert(".".to_owned(), dir.permissions().mode() & 0o777);
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let metadata = entry.metadata().unwrap();
+        if metadata.is_dir() {
+            continue;
+        }
+        modes.insert(
+            entry.file_name().to_string_lossy().into_owned(),
+            metadata.permissions().mode() & 0o777,
+        );
+    }
+    modes
+}
+
 /// A one-calendar Google account for the small window-edge fixtures.
 fn simple_store(temp: &Temp, events: Vec<Event>) {
     add_account(&temp.profile(), &account(ME));
