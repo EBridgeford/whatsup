@@ -1,8 +1,8 @@
 //! SQLite persistence for whatsup.
 //!
 //! One profile directory holds `whatsup.sqlite`. [`Store`] is the write handle; [`Reader`] is a
-//! read-only handle that never creates anything on disk and works while another process (or
-//! another connection in this process) is writing.
+//! read-only handle that never creates a profile or a database and works while another process
+//! (or another connection in this process) is writing.
 
 use std::collections::BTreeSet;
 use std::ops::Deref;
@@ -29,8 +29,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Error {
     #[error("no whatsup profile at {0}; run `whatsup sync` first")]
     Missing(String),
-    #[error("profile from a newer version")]
-    Newer,
+    #[error(
+        "the profile at {0} was written by a different whatsup build; delete it and run `whatsup sync`"
+    )]
+    Schema(String),
     #[error("profile I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("SQLite: {0}")]
@@ -101,7 +103,9 @@ impl Reader {
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
-        schema::check_version(&conn)?;
+        if schema::version(&conn)? != SCHEMA {
+            return Err(Error::Schema(profile.display().to_string()));
+        }
         Ok(Reader { conn })
     }
 
@@ -255,8 +259,12 @@ pub struct Store {
 impl Store {
     /// Open (creating if needed) the profile at `profile`.
     ///
-    /// The directory is created with mode 0700. The connection uses WAL, `synchronous=FULL`,
-    /// foreign keys and a 5 second busy timeout.
+    /// The directory is created with mode 0700. A database that is not stamped with exactly
+    /// [`SCHEMA`] — older, newer, or never written — is deleted along with its `-wal`/`-shm`
+    /// companions and created anew: there are no migrations, and deleting the profile and
+    /// syncing again is the way across a schema change. A database at [`SCHEMA`] is opened as
+    /// it is, without any DDL. The connection uses WAL, `synchronous=FULL`, foreign keys and a
+    /// 5 second busy timeout.
     pub fn open(profile: &Path) -> Result<Store, Error> {
         use std::os::unix::fs::DirBuilderExt;
 
@@ -265,11 +273,18 @@ impl Store {
             .mode(0o700)
             .create(profile)?;
         let db = profile.join(DB_FILE);
-        let conn = Connection::open(&db)?;
-        // Refuse a profile written by a newer build before touching it.
-        schema::check_version(&conn)?;
+        let mut conn = Connection::open(&db)?;
+        // A missing database is created empty here too, so this one test covers it as well.
+        let stale = schema::version(&conn)? != SCHEMA;
+        if stale {
+            drop(conn);
+            remove_db_files(&db)?;
+            conn = Connection::open(&db)?;
+        }
         schema::configure(&conn)?;
-        schema::init(&conn)?;
+        if stale {
+            schema::create(&conn)?;
+        }
         let reader = Reader::open(profile)?;
         Ok(Store { conn, reader })
     }
@@ -414,6 +429,20 @@ impl Deref for Store {
     fn deref(&self) -> &Reader {
         &self.reader
     }
+}
+
+/// Delete the database file and its `-wal`/`-shm` companions, ignoring absent ones.
+fn remove_db_files(db: &Path) -> Result<(), Error> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::remove_file(Path::new(&path)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(())
 }
 
 /// `1`/`0` for a boolean column.

@@ -1,4 +1,7 @@
-//! Schema, pragmas and version handling.
+//! The one schema and the pragmas the write connection uses.
+//!
+//! There is exactly one version of the tables ([crate::SCHEMA]) and no migrations: when the
+//! tables change, the statements below change and a stale database is replaced, not upgraded.
 
 use std::time::Duration;
 
@@ -9,23 +12,23 @@ use crate::{Error, SCHEMA};
 /// How long a write connection waits for a lock before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The whole schema. Every statement is idempotent.
+/// The whole schema, created once in a fresh database.
 pub(crate) const DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS accounts (
+CREATE TABLE accounts (
     name     TEXT PRIMARY KEY NOT NULL,
     kind     TEXT NOT NULL,
     url      TEXT NOT NULL,
     username TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS calendars (
+CREATE TABLE calendars (
     account TEXT NOT NULL,
     id      TEXT NOT NULL,
     name    TEXT NOT NULL,
     PRIMARY KEY (account, id)
 );
 
-CREATE TABLE IF NOT EXISTS events (
+CREATE TABLE events (
     account     TEXT NOT NULL,
     calendar    TEXT NOT NULL,
     id          TEXT NOT NULL,
@@ -43,9 +46,9 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (account, calendar, id)
 );
 
-CREATE INDEX IF NOT EXISTS events_by_start ON events (start);
+CREATE INDEX events_by_start ON events (start);
 
-CREATE TABLE IF NOT EXISTS notified (
+CREATE TABLE notified (
     account  TEXT NOT NULL,
     calendar TEXT NOT NULL,
     id       TEXT NOT NULL,
@@ -54,7 +57,7 @@ CREATE TABLE IF NOT EXISTS notified (
     PRIMARY KEY (account, calendar, id, start)
 );
 
-CREATE TABLE IF NOT EXISTS sync_state (
+CREATE TABLE sync_state (
     account TEXT PRIMARY KEY NOT NULL,
     at      INTEGER NOT NULL,
     ok      INTEGER NOT NULL,
@@ -63,13 +66,9 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 "#;
 
-/// Fail when the profile was written by a newer build.
-pub(crate) fn check_version(conn: &Connection) -> Result<(), Error> {
-    let version = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?;
-    if version > SCHEMA {
-        return Err(Error::Newer);
-    }
-    Ok(())
+/// The schema version the database claims (`PRAGMA user_version`).
+pub(crate) fn version(conn: &Connection) -> Result<i32, Error> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))?)
 }
 
 /// Durable, concurrent-safe, foreign-key enforcing write settings.
@@ -83,10 +82,12 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-/// Create the schema and stamp the version.
-pub(crate) fn init(conn: &Connection) -> Result<(), Error> {
-    conn.execute_batch(DDL)?;
+/// Create the schema and stamp the version, in one transaction.
+pub(crate) fn create(conn: &Connection) -> Result<(), Error> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(DDL)?;
     // `SCHEMA` is an integer constant, so this cannot carry SQL from outside.
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA}"))?;
+    tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA}"))?;
+    tx.commit()?;
     Ok(())
 }

@@ -1,12 +1,13 @@
-//! Account removal, pruning, schema version refusal and directory permissions.
+//! Account removal, pruning, schema replacement and directory permissions.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-use common::{TempProfile, account, caldav_account, calendar, event, note, state};
+use common::{TempProfile, account, calendar, event, note, state};
 use rusqlite::Connection;
 use whatsup_core::event::Event;
 use whatsup_core::sync::SyncPlan;
@@ -52,36 +53,178 @@ fn the_profile_directory_is_private() {
     drop(store);
 }
 
+/// The database file's `-wal`/`-shm` sibling.
+fn sibling(db: &Path, suffix: &str) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// The sorted entry names inside the profile directory.
+fn profile_entries(tmp: &TempProfile) -> Vec<String> {
+    let mut names = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+/// The version stamped in the database file.
+fn version_of(db: &Path) -> i32 {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
+        .unwrap()
+}
+
+/// Every version a stored database can carry that this build must not accept, including the
+/// `0` an unwritten or empty file carries.
+fn wrong_versions() -> Vec<i32> {
+    let mut versions = vec![SCHEMA + 1, SCHEMA - 1, 0];
+    versions.sort_unstable();
+    versions.dedup();
+    versions
+}
+
 #[test]
-fn a_newer_user_version_is_refused() {
-    let tmp = TempProfile::new("admin-newer");
-    {
+fn store_open_replaces_a_database_at_another_version() {
+    for version in wrong_versions() {
+        let tmp = TempProfile::new(&format!("admin-stale-{version}"));
+        {
+            let mut store = Store::open(tmp.path()).unwrap();
+            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)], 300);
+            assert_eq!(store.all_events().unwrap().len(), 1);
+        }
+        {
+            let conn = Connection::open(tmp.db()).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+                .unwrap();
+        }
+        assert_eq!(version_of(&tmp.db()), version);
+
         let mut store = Store::open(tmp.path()).unwrap();
+        assert!(
+            store.accounts().unwrap().is_empty(),
+            "user_version {version}: the old accounts are gone"
+        );
+        assert!(
+            store.calendars().unwrap().is_empty(),
+            "user_version {version}: the old calendars are gone"
+        );
+        assert!(
+            store.all_events().unwrap().is_empty(),
+            "user_version {version}: the old events are gone"
+        );
+        assert!(
+            store.notified().unwrap().is_empty(),
+            "user_version {version}: the old reminders are gone"
+        );
+        assert!(
+            store.sync_states().unwrap().is_empty(),
+            "user_version {version}: the old sync states are gone"
+        );
+        assert_eq!(version_of(&tmp.db()), SCHEMA);
+
+        // The replacement is a working database, not just an empty file.
+        let fresh = event(ME, "c", "2", 500, 600);
         store
-            .put_account(&caldav_account(ME, "https://dav.example.com"))
+            .apply_sync(
+                ME,
+                &[calendar("c", "C")],
+                &SyncPlan {
+                    upsert: vec![fresh.clone()],
+                    delete: Vec::new(),
+                },
+                &state(ME, 2, true, "ok", 1),
+            )
             .unwrap();
+        assert_eq!(store.all_events().unwrap(), vec![fresh]);
     }
-    {
-        let conn = Connection::open(tmp.db()).unwrap();
-        conn.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA + 1))
-            .unwrap();
-    }
+}
 
-    assert!(matches!(Store::open(tmp.path()), Err(Error::Newer)));
-    assert!(matches!(
-        whatsup_store::Reader::open(tmp.path()),
-        Err(Error::Newer)
-    ));
-
+#[test]
+fn store_open_drops_the_stale_write_ahead_log() {
+    let tmp = TempProfile::new("admin-stale-wal");
+    fs::create_dir_all(tmp.path()).unwrap();
+    // A writer that crashed without checkpointing left its committed rows in `-wal`.
     let conn = Connection::open(tmp.db()).unwrap();
-    let version = conn
-        .query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
-        .unwrap();
-    assert_eq!(
-        version,
-        SCHEMA + 1,
-        "the refused open must not rewrite the version"
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE accounts (
+             name TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
+             url TEXT NOT NULL, username TEXT NOT NULL);
+         INSERT INTO accounts VALUES('ghost@example.com', 'google', '', '');
+         PRAGMA user_version = {};",
+        SCHEMA + 1
+    ))
+    .unwrap();
+    let wal = sibling(&tmp.db(), "-wal");
+    assert!(
+        fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+        "the fixture must leave a hot WAL behind"
     );
+    assert!(sibling(&tmp.db(), "-shm").is_file());
+    // Never closed: closing would checkpoint the WAL and clean up after itself.
+    std::mem::forget(conn);
+
+    let mut store = Store::open(tmp.path()).unwrap();
+    assert!(store.accounts().unwrap().is_empty(), "the WAL was replayed");
+    assert_eq!(version_of(&tmp.db()), SCHEMA);
+    store.put_account(&account(ME)).unwrap();
+    assert_eq!(store.accounts().unwrap(), vec![account(ME)]);
+}
+
+#[test]
+fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
+    for version in wrong_versions() {
+        let tmp = TempProfile::new(&format!("admin-reader-stale-{version}"));
+        {
+            let mut store = Store::open(tmp.path()).unwrap();
+            seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)], 300);
+        }
+        {
+            let conn = Connection::open(tmp.db()).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {version}"))
+                .unwrap();
+        }
+        let before = fs::read(tmp.db()).unwrap();
+
+        let err = whatsup_store::Reader::open(tmp.path()).unwrap_err();
+        match err {
+            Error::Schema(path) => assert_eq!(
+                path,
+                tmp.path().display().to_string(),
+                "the error names the profile"
+            ),
+            other => panic!("user_version {version}: expected Error::Schema, got {other:?}"),
+        }
+
+        assert_eq!(
+            fs::read(tmp.db()).unwrap(),
+            before,
+            "user_version {version}: the reader rewrote the database"
+        );
+        assert_eq!(
+            version_of(&tmp.db()),
+            version,
+            "user_version {version}: the reader rewrote the version"
+        );
+        // SQLite itself creates its `-shm`/`-wal` sidecars for any WAL-mode connection, a
+        // read-only one included; the reader writes no data through them.
+        let unexpected = profile_entries(&tmp)
+            .into_iter()
+            .filter(|name| {
+                name != DB_FILE
+                    && name != &format!("{DB_FILE}-wal")
+                    && name != &format!("{DB_FILE}-shm")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unexpected.is_empty(),
+            "user_version {version}: the reader created {unexpected:?}"
+        );
+    }
 }
 
 #[test]
