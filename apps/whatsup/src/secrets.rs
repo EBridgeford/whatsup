@@ -61,6 +61,13 @@ impl Secrets {
         Ok(self.dir.join(Self::file_name(reference)?))
     }
 
+    /// The staging path a write renames from, and a removal cleans up: the target plus `.new`.
+    fn staging_path(target: &Path) -> PathBuf {
+        let mut staging = target.as_os_str().to_owned();
+        staging.push(".new");
+        PathBuf::from(staging)
+    }
+
     /// The parsed secret of one reference.
     pub fn read(&self, reference: &str) -> Result<Value, String> {
         let path = self.path(reference)?;
@@ -86,9 +93,7 @@ impl Secrets {
             .map_err(|error| format!("cannot create {}: {error}", self.dir.display()))?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("cannot lock down {}: {error}", self.dir.display()))?;
-        let mut temporary = target.clone().into_os_string();
-        temporary.push(".new");
-        let temporary = PathBuf::from(temporary);
+        let temporary = Self::staging_path(&target);
         match fs::remove_file(&temporary) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -115,13 +120,28 @@ impl Secrets {
             .map_err(|error| format!("cannot install {}: {error}", target.display()))
     }
 
-    /// Removes one secret, if there is one.
+    /// Removes one secret and any staging file a crashed write left behind.
+    ///
+    /// Both names are attempted even when the first fails; the first real error is the one
+    /// reported.
     pub fn remove(&self, reference: &str) -> Result<(), String> {
         let path = self.path(reference)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+        let staging = Self::staging_path(&path);
+        let mut first_error: Option<String> = None;
+        for file in [&path, &staging] {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    first_error.get_or_insert_with(|| {
+                        format!("cannot remove {}: {error}", file.display())
+                    });
+                }
+            }
+        }
+        match first_error {
+            Some(sentence) => Err(sentence),
+            None => Ok(()),
         }
     }
 
@@ -266,6 +286,39 @@ mod tests {
         assert_eq!(secrets.password(&reference).unwrap(), "hunter2");
         secrets.remove(&reference).unwrap();
         assert!(!file.exists());
+    }
+
+    /// A crashed write leaves `NAME.json.new`, which holds the secret in plain text: removing
+    /// the account must not leave it behind.
+    #[test]
+    fn removing_a_secret_removes_a_leftover_staging_file_too() {
+        let temp = Temp::new("staging-remove");
+        let secrets = Secrets::new(&temp.base);
+        let reference = Secrets::reference_for("work");
+        secrets.write_password(&reference, "hunter2").unwrap();
+        let dir = temp.base.join("secrets");
+        let file = dir.join("work.json");
+        let staging = dir.join("work.json.new");
+        fs::write(&staging, "{\"password\": \"leftover\"}").unwrap();
+        assert!(file.exists() && staging.exists());
+
+        secrets.remove(&reference).unwrap();
+        assert!(!file.exists(), "the secret survived its removal");
+        assert!(!staging.exists(), "the staging file outlived the account");
+    }
+
+    #[test]
+    fn removing_when_only_a_staging_file_is_left_removes_it() {
+        let temp = Temp::new("staging-only");
+        let secrets = Secrets::new(&temp.base);
+        let reference = Secrets::reference_for("work");
+        let dir = temp.base.join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join("work.json.new");
+        fs::write(&staging, "{\"refresh_token\": \"leftover\"}").unwrap();
+
+        secrets.remove(&reference).unwrap();
+        assert!(!staging.exists(), "the staging file survived the removal");
     }
 
     #[test]
