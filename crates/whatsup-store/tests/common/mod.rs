@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use whatsup_core::event::{Calendar, Event, EventKey, Response, Status};
 use whatsup_core::feed::{Change, ChangeType, FeedRow};
-use whatsup_store::{Account, AccountKind, ChangePageRows, Store, SyncState};
+use whatsup_store::{Access, Account, AccountKind, ChangePageRows, Store, SyncState};
 
 /// Makes every fixture directory of one process unique, whatever the clock resolution.
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -64,13 +64,14 @@ impl Drop for TempProfile {
     }
 }
 
-/// A plain Google account.
+/// A plain read-only Google account.
 pub fn account(name: &str) -> Account {
     Account {
         name: name.to_owned(),
         kind: AccountKind::Google,
         url: String::new(),
         username: name.to_owned(),
+        access: Access::ReadOnly,
     }
 }
 
@@ -81,6 +82,7 @@ pub fn caldav_account(name: &str, url: &str) -> Account {
         kind: AccountKind::Caldav,
         url: url.to_owned(),
         username: name.to_owned(),
+        access: Access::ReadOnly,
     }
 }
 

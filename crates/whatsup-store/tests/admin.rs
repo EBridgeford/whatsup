@@ -135,6 +135,35 @@ fn store_open_replaces_a_database_at_another_version() {
 }
 
 #[test]
+fn a_schema_2_database_is_replaced_and_the_reader_refuses_it() {
+    let tmp = TempProfile::new("admin-schema-2");
+    {
+        let mut store = Store::open(tmp.path()).unwrap();
+        seed(&mut store, ME, &[event(ME, "c", "1", 100, 200)]);
+    }
+    {
+        let conn = Connection::open(tmp.db()).unwrap();
+        // Rewind the stamp to the shape this build no longer writes: a database from version 2,
+        // whose accounts table had no access column.
+        conn.execute_batch("PRAGMA user_version = 2").unwrap();
+    }
+
+    match whatsup_store::Reader::open(tmp.path()) {
+        Err(Error::Schema(path)) => assert_eq!(path, tmp.path().display().to_string()),
+        other => panic!("a version 2 database must be refused, got {other:?}"),
+    }
+    assert_eq!(version_of(&tmp.db()), 2, "the reader left the stamp alone");
+
+    let store = Store::open(tmp.path()).unwrap();
+    assert!(
+        store.accounts().unwrap().is_empty(),
+        "the version 2 accounts are gone"
+    );
+    assert!(store.all_events().unwrap().is_empty());
+    assert_eq!(version_of(&tmp.db()), whatsup_store::SCHEMA);
+}
+
+#[test]
 fn store_open_drops_the_stale_write_ahead_log() {
     let tmp = TempProfile::new("admin-stale-wal");
     fs::create_dir_all(tmp.path()).unwrap();
@@ -183,12 +212,24 @@ fn reader_refuses_a_database_at_another_version_and_changes_nothing() {
         let before = fs::read(tmp.db()).unwrap();
 
         let err = whatsup_store::Reader::open(tmp.path()).unwrap_err();
-        match err {
-            Error::Schema(path) => assert_eq!(
-                path,
-                tmp.path().display().to_string(),
-                "the error names the profile"
-            ),
+        match &err {
+            Error::Schema(path) => {
+                assert_eq!(
+                    path,
+                    &tmp.path().display().to_string(),
+                    "the error names the profile"
+                );
+                // A different build's database, and what the refusal promises happens next.
+                let expected = format!(
+                    "the database at {} was written by a different whatsup build; the next `whatsup` command that writes (for example `whatsup sync`) replaces it with an empty one, after which every account must be added again",
+                    tmp.path().display()
+                );
+                assert_eq!(
+                    err.to_string(),
+                    expected,
+                    "user_version {version}: the refusal says what happens next"
+                );
+            }
             other => panic!("user_version {version}: expected Error::Schema, got {other:?}"),
         }
 

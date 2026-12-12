@@ -24,7 +24,8 @@ CREATE TABLE accounts (
     name     TEXT PRIMARY KEY NOT NULL,
     kind     TEXT NOT NULL,
     url      TEXT NOT NULL,
-    username TEXT NOT NULL
+    username TEXT NOT NULL,
+    access   TEXT NOT NULL
 );
 
 CREATE TABLE calendars (

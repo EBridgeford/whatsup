@@ -21,7 +21,7 @@ mod row;
 mod schema;
 
 /// The schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA: i32 = 2;
+pub const SCHEMA: i32 = 3;
 /// The database file name inside a profile directory.
 pub const DB_FILE: &str = "whatsup.sqlite";
 
@@ -34,7 +34,7 @@ pub enum Error {
     #[error("no whatsup profile at {0}; run `whatsup sync` first")]
     Missing(String),
     #[error(
-        "the profile at {0} was written by a different whatsup build; delete it and run `whatsup sync`"
+        "the database at {0} was written by a different whatsup build; the next `whatsup` command that writes (for example `whatsup sync`) replaces it with an empty one, after which every account must be added again"
     )]
     Schema(String),
     #[error("profile I/O: {0}")]
@@ -69,6 +69,32 @@ impl AccountKind {
     }
 }
 
+/// What this build may do with an account's calendars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Read the account's calendars and events; never change anything upstream.
+    ReadOnly,
+    /// Read, and also create events upstream.
+    Modify,
+}
+
+impl Access {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Access::ReadOnly => "read-only",
+            Access::Modify => "modify",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read-only" => Some(Access::ReadOnly),
+            "modify" => Some(Access::Modify),
+            _ => None,
+        }
+    }
+}
+
 /// One configured account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -76,6 +102,7 @@ pub struct Account {
     pub kind: AccountKind,
     pub url: String,
     pub username: String,
+    pub access: Access,
 }
 
 /// The outcome of the last sync attempt for one account.
@@ -131,7 +158,7 @@ impl Reader {
     pub fn accounts(&self) -> Result<Vec<Account>, Error> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, kind, url, username FROM accounts ORDER BY name")?;
+            .prepare("SELECT name, kind, url, username, access FROM accounts ORDER BY name")?;
         let rows = stmt.query_map([], row::raw_account)?;
         let raws = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         raws.into_iter()
@@ -399,14 +426,17 @@ impl Store {
     /// Insert or replace the account with this name.
     pub fn put_account(&mut self, account: &Account) -> Result<(), Error> {
         self.conn.execute(
-            "INSERT INTO accounts(name, kind, url, username) VALUES(?1, ?2, ?3, ?4)
+            "INSERT INTO accounts(name, kind, url, username, access) \
+             VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(name) DO UPDATE SET
-                 kind = excluded.kind, url = excluded.url, username = excluded.username",
+                 kind = excluded.kind, url = excluded.url, username = excluded.username,
+                 access = excluded.access",
             params![
                 account.name,
                 account.kind.as_str(),
                 account.url,
-                account.username
+                account.username,
+                account.access.as_str()
             ],
         )?;
         Ok(())
@@ -727,6 +757,7 @@ mod tests {
             kind: AccountKind::Google,
             url: String::new(),
             username: name.to_owned(),
+            access: crate::Access::ReadOnly,
         }
     }
 
