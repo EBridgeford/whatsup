@@ -11,8 +11,8 @@ use common::{TempProfile, account, caldav_account, calendar, event, state};
 use rusqlite::Connection;
 use whatsup_core::sync::SyncPlan;
 use whatsup_store::{
-    Access, AccountKind, Error, Store, drop_account, load_accounts, parse_accounts, put_account,
-    render_accounts,
+    Access, Account, AccountKind, Error, ProfileLock, Store, drop_account, load_accounts,
+    parse_accounts, put_account, render_accounts,
 };
 
 const ME: &str = "me@example.com";
@@ -30,6 +30,18 @@ fn entry(name: &str) -> String {
 fn write_file(tmp: &TempProfile, text: &str) {
     fs::create_dir_all(tmp.path()).unwrap();
     fs::write(tmp.accounts(), text).unwrap();
+}
+
+/// Hold the profile and insert `account`, as one command would.
+fn put(tmp: &TempProfile, account: &Account) {
+    let lock = ProfileLock::acquire(tmp.path()).unwrap();
+    put_account(&lock, account).unwrap();
+}
+
+/// Hold the profile and remove the account named `name`, as one command would.
+fn drop_one(tmp: &TempProfile, name: &str) -> Option<Account> {
+    let lock = ProfileLock::acquire(tmp.path()).unwrap();
+    drop_account(&lock, name).unwrap()
 }
 
 #[test]
@@ -89,7 +101,7 @@ fn put_account_tightens_a_wider_profile_directory() {
     fs::create_dir_all(tmp.path()).unwrap();
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
-    put_account(tmp.path(), &account(ME)).unwrap();
+    put(&tmp, &account(ME));
     let dir = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir, 0o700, "profile directory mode is {dir:o}");
 }
@@ -97,7 +109,7 @@ fn put_account_tightens_a_wider_profile_directory() {
 #[test]
 fn put_account_creates_a_private_file_and_leaves_no_temporary_behind() {
     let tmp = TempProfile::new("accounts-put");
-    put_account(tmp.path(), &account(ME)).unwrap();
+    put(&tmp, &account(ME));
 
     let dir = fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777;
     assert_eq!(dir, 0o700, "profile directory mode is {dir:o}");
@@ -129,7 +141,7 @@ fn put_account_does_not_write_through_a_leftover_staging_symlink() {
     let staging = tmp.path().join("accounts.json.new");
     std::os::unix::fs::symlink(&victim, &staging).unwrap();
 
-    put_account(tmp.path(), &account(ME)).unwrap();
+    put(&tmp, &account(ME));
 
     assert_eq!(
         fs::read_to_string(&victim).unwrap(),
@@ -155,8 +167,8 @@ fn put_account_does_not_write_through_a_leftover_staging_symlink() {
 #[test]
 fn put_account_replaces_by_name_and_sorts_the_rest() {
     let tmp = TempProfile::new("accounts-replace");
-    put_account(tmp.path(), &caldav_account(WORK, "https://example.com/dav")).unwrap();
-    put_account(tmp.path(), &account(ME)).unwrap();
+    put(&tmp, &caldav_account(WORK, "https://example.com/dav"));
+    put(&tmp, &account(ME));
     assert_eq!(
         load_accounts(tmp.path()).unwrap(),
         vec![account(ME), caldav_account(WORK, "https://example.com/dav")],
@@ -166,7 +178,7 @@ fn put_account_replaces_by_name_and_sorts_the_rest() {
     let mut changed = account(ME);
     changed.access = Access::Modify;
     changed.username = "someone@example.com".to_owned();
-    put_account(tmp.path(), &changed).unwrap();
+    put(&tmp, &changed);
     assert_eq!(
         load_accounts(tmp.path()).unwrap(),
         vec![changed, caldav_account(WORK, "https://example.com/dav")],
@@ -182,17 +194,14 @@ fn put_account_replaces_by_name_and_sorts_the_rest() {
 #[test]
 fn drop_account_returns_the_account_and_none_for_an_unknown_name() {
     let tmp = TempProfile::new("accounts-drop");
-    put_account(tmp.path(), &account(ME)).unwrap();
-    put_account(tmp.path(), &account(WORK)).unwrap();
+    put(&tmp, &account(ME));
+    put(&tmp, &account(WORK));
     let before = fs::read(tmp.accounts()).unwrap();
 
-    assert_eq!(drop_account(tmp.path(), WORK).unwrap(), Some(account(WORK)));
+    assert_eq!(drop_one(&tmp, WORK), Some(account(WORK)));
     assert_eq!(load_accounts(tmp.path()).unwrap(), vec![account(ME)]);
-    assert_eq!(drop_account(tmp.path(), WORK).unwrap(), None);
-    assert_eq!(
-        drop_account(tmp.path(), "nobody@example.com").unwrap(),
-        None
-    );
+    assert_eq!(drop_one(&tmp, WORK), None);
+    assert_eq!(drop_one(&tmp, "nobody@example.com"), None);
     assert_ne!(
         fs::read(tmp.accounts()).unwrap(),
         before,
@@ -200,7 +209,7 @@ fn drop_account_returns_the_account_and_none_for_an_unknown_name() {
     );
 
     // Removing the last account leaves an empty list, not a missing file.
-    assert_eq!(drop_account(tmp.path(), ME).unwrap(), Some(account(ME)));
+    assert_eq!(drop_one(&tmp, ME), Some(account(ME)));
     assert_eq!(load_accounts(tmp.path()).unwrap(), Vec::new());
     assert_eq!(
         fs::read_to_string(tmp.accounts()).unwrap(),
@@ -213,7 +222,7 @@ fn the_file_holds_only_the_secret_reference() {
     let tmp = TempProfile::new("accounts-secret-reference");
     let mut mine = account(ME);
     mine.secret = "file:me-google.json".to_owned();
-    put_account(tmp.path(), &mine).unwrap();
+    put(&tmp, &mine);
 
     let text = fs::read_to_string(tmp.accounts()).unwrap();
     assert!(text.contains("\"secret\": \"file:me-google.json\""));
@@ -349,8 +358,8 @@ fn the_database_has_no_accounts_table() {
 #[test]
 fn accounts_survive_the_database_being_replaced_or_deleted() {
     let tmp = TempProfile::new("accounts-survive");
-    put_account(tmp.path(), &account(ME)).unwrap();
-    put_account(tmp.path(), &caldav_account(WORK, "https://example.com/dav")).unwrap();
+    put(&tmp, &account(ME));
+    put(&tmp, &caldav_account(WORK, "https://example.com/dav"));
     let expected = vec![account(ME), caldav_account(WORK, "https://example.com/dav")];
 
     // A database written by another build: stamped 2, so `Store::open` replaces it.
@@ -373,7 +382,7 @@ fn accounts_survive_the_database_being_replaced_or_deleted() {
 #[test]
 fn removing_the_cache_leaves_the_accounts_file_alone() {
     let tmp = TempProfile::new("accounts-remove-cache");
-    put_account(tmp.path(), &account(ME)).unwrap();
+    put(&tmp, &account(ME));
     let before = fs::read(tmp.accounts()).unwrap();
 
     let mut store = Store::open(tmp.path()).unwrap();
@@ -401,4 +410,123 @@ fn removing_the_cache_leaves_the_accounts_file_alone() {
     assert!(store.all_events().unwrap().is_empty());
     assert_eq!(fs::read(tmp.accounts()).unwrap(), before);
     assert_eq!(load_accounts(tmp.path()).unwrap(), vec![account(ME)]);
+}
+
+/// Eight threads, each holding the profile lock for its own read-modify-write: every account
+/// they add has to survive, and the file has to stay one parseable list. Without the lock the
+/// last writer wins and the others vanish.
+#[test]
+fn concurrent_puts_under_the_lock_keep_every_account() {
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 5;
+
+    let tmp = TempProfile::new("accounts-lock-parallel");
+    let profile = tmp.path().to_path_buf();
+    let mut handles = Vec::new();
+    for worker in 0..WORKERS {
+        let profile = profile.clone();
+        handles.push(std::thread::spawn(move || {
+            let name = format!("w{worker}@example.com");
+            for round in 0..ROUNDS {
+                let mut entry = account(&name);
+                entry.username = format!("round {round}");
+                let lock = ProfileLock::acquire(&profile).unwrap();
+                put_account(&lock, &entry).unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let accounts = load_accounts(tmp.path()).unwrap();
+    let mut names = accounts
+        .iter()
+        .map(|account| account.name.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    let expected = (0..WORKERS)
+        .map(|worker| format!("w{worker}@example.com"))
+        .collect::<Vec<_>>();
+    assert_eq!(names, expected, "an account was lost between writers");
+    assert_eq!(
+        accounts.len(),
+        WORKERS,
+        "a thread added its account more than once"
+    );
+    for entry in &accounts {
+        assert_eq!(entry.username, format!("round {}", ROUNDS - 1));
+    }
+    // The file is exactly the rendered accounts, so it parses and no staging file is left.
+    assert_eq!(
+        fs::read_to_string(tmp.accounts()).unwrap(),
+        render_accounts(&accounts)
+    );
+    assert_eq!(
+        tmp.profile_entries(),
+        vec!["accounts.json".to_owned()],
+        "a staging file survived the writers"
+    );
+}
+
+/// A second hold on the same profile waits for the first one to be dropped, rather than
+/// stealing the lock. The wait is a bounded timeout: a short one while the first guard lives,
+/// a generous one after it is released.
+#[test]
+fn a_second_lock_waits_until_the_first_is_released() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempProfile::new("accounts-lock-waits");
+    let held = ProfileLock::acquire(tmp.path()).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let profile = tmp.path().to_path_buf();
+    let waiter = std::thread::spawn(move || {
+        let second = ProfileLock::acquire(&profile).unwrap();
+        sender
+            .send(second.profile().to_path_buf())
+            .expect("the test stopped listening");
+        second
+    });
+
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the second hold was granted while the first was still alive"
+    );
+    drop(held);
+    assert_eq!(
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second hold never came after the first was dropped"),
+        tmp.path()
+    );
+    drop(waiter.join().unwrap());
+}
+
+/// The lock is on the directory itself: it creates no lock file and leaves the profile holding
+/// only what a write puts there.
+#[test]
+fn the_lock_leaves_nothing_new_in_the_profile() {
+    let tmp = TempProfile::new("accounts-lock-no-file");
+    assert!(tmp.entries().is_empty(), "{:?}", tmp.entries());
+
+    let lock = ProfileLock::acquire(tmp.path()).unwrap();
+    assert_eq!(lock.profile(), tmp.path());
+    assert_eq!(
+        tmp.profile_entries(),
+        Vec::<String>::new(),
+        "the lock created a file"
+    );
+    put_account(&lock, &account(ME)).unwrap();
+    assert_eq!(
+        tmp.profile_entries(),
+        vec!["accounts.json".to_owned()],
+        "the lock left something beside the accounts file"
+    );
+    drop(lock);
+    assert_eq!(
+        tmp.profile_entries(),
+        vec!["accounts.json".to_owned()],
+        "releasing the lock left something behind"
+    );
 }

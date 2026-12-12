@@ -32,8 +32,9 @@ fn seed_google(profile: &Path, base: &str, access: Access) {
         r#"{"client_id":"id.apps.example.com","client_secret":"client-secret","refresh_token":"rt-1"}"#,
     )
     .unwrap();
+    let lock = whatsup_store::ProfileLock::acquire(profile).unwrap();
     whatsup_store::put_account(
-        profile,
+        &lock,
         &Account {
             name: "work".to_owned(),
             kind: AccountKind::Google,

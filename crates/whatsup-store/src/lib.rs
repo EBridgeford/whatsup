@@ -10,7 +10,9 @@
 //!
 //! Accounts are not in the database: they live in the profile's [`ACCOUNTS_FILE`], so replacing
 //! the cache costs a re-sync and never the account list. This module owns that file; see
-//! [`load_accounts`], [`put_account`] and [`drop_account`].
+//! [`load_accounts`], [`put_account`] and [`drop_account`]. Every change to the accounts file,
+//! the grants file or a secret runs under one [`ProfileLock`] on the profile directory, which the
+//! shell takes once per command.
 
 use std::ops::Deref;
 use std::path::Path;
@@ -26,8 +28,8 @@ mod row;
 mod schema;
 
 pub use accounts::{
-    ACCOUNTS_FILE, Access, Account, AccountKind, drop_account, load_accounts, parse_accounts,
-    put_account, render_accounts,
+    ACCOUNTS_FILE, Access, Account, AccountKind, ProfileLock, drop_account, load_accounts,
+    parse_accounts, put_account, render_accounts,
 };
 
 /// The schema version this build writes (`PRAGMA user_version`).

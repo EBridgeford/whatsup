@@ -9,7 +9,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
 use whatsup_core::google::{self, GoogleEndpoints};
 use whatsup_core::http::SourceError;
-use whatsup_store::{Access, Account, AccountKind, Store};
+use whatsup_store::{Access, Account, AccountKind, ProfileLock, Store};
 
 use crate::net;
 use crate::secrets::{GoogleSecret, Secrets};
@@ -42,11 +42,14 @@ pub fn add_caldav(profile: &Path, name: &str, user: &str, url: &str, access: Acc
     if password.is_empty() {
         return Err("the password on stdin is empty; nothing was stored".into());
     }
-    let previous = previous_account(profile, name)?;
     let secret = Secrets::reference_for(name);
-    Secrets::new(profile).write_password(&secret, &password)?;
-    store_account(
-        profile,
+    // Everything slow happened without the lock; the read-modify-write is what holds it.
+    let lock = ProfileLock::acquire(profile)?;
+    let previous = previous_account(&lock, name)?;
+    let secrets = Secrets::new(profile);
+    secrets.write_password(&lock, &secret, &password)?;
+    whatsup_store::put_account(
+        &lock,
         &Account {
             name: name.to_owned(),
             kind: AccountKind::Caldav,
@@ -56,7 +59,7 @@ pub fn add_caldav(profile: &Path, name: &str, user: &str, url: &str, access: Acc
             secret: secret.clone(),
         },
     )?;
-    drop_replaced_secret(profile, previous.as_ref(), &secret)?;
+    drop_replaced_secret(&lock, &secrets, previous.as_ref(), &secret)?;
     println!(
         "account={name} added kind=caldav access={}",
         access.as_str()
@@ -86,34 +89,39 @@ pub fn list(profile: &Path) -> Result<()> {
 
 /// Forgets an account: its definition, its secret and its cached events.
 pub fn remove(profile: &Path, name: &str, now: i64) -> Result<()> {
-    let Some(account) = whatsup_store::drop_account(profile, name)? else {
+    let lock = ProfileLock::acquire(profile)?;
+    let Some(account) = whatsup_store::drop_account(&lock, name)? else {
         return Err(format!("there is no account named {name}").into());
     };
-    Secrets::new(profile).remove(&account.secret)?;
+    Secrets::new(profile).remove(&lock, &account.secret)?;
+    // The cache cleanup runs under the same hold, so a remove cannot interleave with an add
+    // opening the same database.
     Store::open(profile)?.remove_account(name, now)?;
     println!("account={name} removed");
     Ok(())
 }
 
 /// The account the file holds under `name`, if any: what a re-add replaces.
-fn previous_account(profile: &Path, name: &str) -> Result<Option<Account>> {
-    Ok(whatsup_store::load_accounts(profile)?
+///
+/// Re-read under the caller's lock, so a concurrent add cannot slip between the read and the
+/// write that replaces it.
+fn previous_account(lock: &ProfileLock, name: &str) -> Result<Option<Account>> {
+    Ok(whatsup_store::load_accounts(lock.profile())?
         .into_iter()
         .find(|account| account.name == name))
 }
 
-/// Puts one account in the profile's accounts file, replacing one of the same name.
-fn store_account(profile: &Path, account: &Account) -> Result<()> {
-    whatsup_store::put_account(profile, account)?;
-    Ok(())
-}
-
 /// Removes the secret of a replaced account that used a different reference.
-fn drop_replaced_secret(profile: &Path, previous: Option<&Account>, secret: &str) -> Result<()> {
+fn drop_replaced_secret(
+    lock: &ProfileLock,
+    secrets: &Secrets,
+    previous: Option<&Account>,
+    secret: &str,
+) -> Result<()> {
     if let Some(previous) = previous
         && previous.secret != secret
     {
-        Secrets::new(profile).remove(&previous.secret)?;
+        secrets.remove(lock, &previous.secret)?;
     }
     Ok(())
 }
@@ -180,9 +188,14 @@ pub fn add_google(
                 .into(),
         );
     };
-    let previous = previous_account(profile, name)?;
     let secret = Secrets::reference_for(name);
-    Secrets::new(profile).write_google(
+    // The browser dance and the token exchange are done; only the read-modify-write holds the
+    // lock.
+    let lock = ProfileLock::acquire(profile)?;
+    let previous = previous_account(&lock, name)?;
+    let secrets = Secrets::new(profile);
+    secrets.write_google(
+        &lock,
         &secret,
         &GoogleSecret {
             client_id,
@@ -190,8 +203,8 @@ pub fn add_google(
             refresh_token,
         },
     )?;
-    store_account(
-        profile,
+    whatsup_store::put_account(
+        &lock,
         &Account {
             name: name.to_owned(),
             kind: AccountKind::Google,
@@ -201,7 +214,7 @@ pub fn add_google(
             secret: secret.clone(),
         },
     )?;
-    drop_replaced_secret(profile, previous.as_ref(), &secret)?;
+    drop_replaced_secret(&lock, &secrets, previous.as_ref(), &secret)?;
     println!(
         "account={name} added kind=google access={}",
         access.as_str()

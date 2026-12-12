@@ -352,8 +352,9 @@ pub fn event(id: &str, title: &str, start: i64, end: i64) -> Event {
 /// Puts an account and its events straight into a profile, without any network.
 pub fn seed(profile: &Path, name: &str, events: &[Event]) {
     let mut store = Store::open(profile).unwrap();
+    let lock = whatsup_store::ProfileLock::acquire(profile).unwrap();
     whatsup_store::put_account(
-        profile,
+        &lock,
         &Account {
             name: name.to_owned(),
             kind: AccountKind::Caldav,

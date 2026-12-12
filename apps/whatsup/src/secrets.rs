@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use whatsup_store::ProfileLock;
 
 /// The prefix every secret reference starts with.
 const REFERENCE_PREFIX: &str = "file:";
@@ -83,12 +84,13 @@ impl Secrets {
 
     /// Writes one secret atomically, mode 0600 in a mode 0700 directory.
     ///
-    /// This is the first writer a new profile usually sees, so it is also where the profile
-    /// directory itself is created or tightened to 0700.
-    pub fn write(&self, reference: &str, value: &Value) -> Result<(), String> {
+    /// Runs under the caller's profile lock, so a secret and the account that references it
+    /// are always changed by the same hold. This is the first writer a new profile usually
+    /// sees, so it is also where the profile directory itself is created or tightened to 0700.
+    pub fn write(&self, lock: &ProfileLock, reference: &str, value: &Value) -> Result<(), String> {
         let target = self.path(reference)?;
-        whatsup_store::secure_profile_dir(&self.profile)
-            .map_err(|error| format!("cannot create {}: {error}", self.profile.display()))?;
+        whatsup_store::secure_profile_dir(lock.profile())
+            .map_err(|error| format!("cannot create {}: {error}", lock.profile().display()))?;
         // Created at 0700 in one step rather than created at the umask and tightened after, so
         // the directory never exists wider than its contents need.
         std::fs::DirBuilder::new()
@@ -129,9 +131,9 @@ impl Secrets {
 
     /// Removes one secret and any staging file a crashed write left behind.
     ///
-    /// Both names are attempted even when the first fails; the first real error is the one
-    /// reported.
-    pub fn remove(&self, reference: &str) -> Result<(), String> {
+    /// Runs under the caller's profile lock. Both names are attempted even when the first
+    /// fails; the first real error is the one reported.
+    pub fn remove(&self, _lock: &ProfileLock, reference: &str) -> Result<(), String> {
         let path = self.path(reference)?;
         let staging = Self::staging_path(&path);
         let mut first_error: Option<String> = None;
@@ -166,8 +168,14 @@ impl Secrets {
         })
     }
 
-    pub fn write_google(&self, reference: &str, secret: &GoogleSecret) -> Result<(), String> {
+    pub fn write_google(
+        &self,
+        lock: &ProfileLock,
+        reference: &str,
+        secret: &GoogleSecret,
+    ) -> Result<(), String> {
         self.write(
+            lock,
             reference,
             &json!({
                 "client_id": secret.client_id,
@@ -178,22 +186,32 @@ impl Secrets {
     }
 
     /// Replaces the refresh token of a Google secret, keeping the client credentials.
+    ///
+    /// Takes the profile lock itself for its short read-modify-write: sync calls it without
+    /// one, and holding a lock before calling it would deadlock.
     pub fn update_google_refresh_token(
         &self,
         reference: &str,
         refresh_token: &str,
     ) -> Result<(), String> {
+        let lock = ProfileLock::acquire(&self.profile)
+            .map_err(|error| format!("cannot lock {}: {error}", self.profile.display()))?;
         let mut secret = self.google(reference)?;
         secret.refresh_token = refresh_token.to_owned();
-        self.write_google(reference, &secret)
+        self.write_google(&lock, reference, &secret)
     }
 
     pub fn password(&self, reference: &str) -> Result<String, String> {
         field(&self.read(reference)?, "password", reference)
     }
 
-    pub fn write_password(&self, reference: &str, password: &str) -> Result<(), String> {
-        self.write(reference, &json!({"password": password}))
+    pub fn write_password(
+        &self,
+        lock: &ProfileLock,
+        reference: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        self.write(lock, reference, &json!({"password": password}))
     }
 }
 
@@ -247,8 +265,10 @@ mod tests {
         let secrets = Secrets::new(&temp.base);
         let reference = Secrets::reference_for("work");
         assert_eq!(reference, "file:work.json");
+        let lock = ProfileLock::acquire(&temp.base).unwrap();
         secrets
             .write_google(
+                &lock,
                 &reference,
                 &GoogleSecret {
                     client_id: "id.apps.example.com".to_owned(),
@@ -257,6 +277,7 @@ mod tests {
                 },
             )
             .unwrap();
+        drop(lock);
         let dir = temp.base.join("secrets");
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -311,12 +332,15 @@ mod tests {
         assert!(!temp.base.join("secrets").join("work.json").exists());
         let error = secrets.password(&reference).unwrap_err();
         assert!(error.contains("file:work.json"), "{error}");
-        secrets.remove(&reference).unwrap();
-        secrets.write_password(&reference, "hunter2").unwrap();
+        let lock = ProfileLock::acquire(&temp.base).unwrap();
+        secrets.remove(&lock, &reference).unwrap();
+        secrets
+            .write_password(&lock, &reference, "hunter2")
+            .unwrap();
         let file = temp.base.join("secrets").join("work.json");
         assert!(file.exists());
         assert_eq!(secrets.password(&reference).unwrap(), "hunter2");
-        secrets.remove(&reference).unwrap();
+        secrets.remove(&lock, &reference).unwrap();
         assert!(!file.exists());
     }
 
@@ -327,14 +351,17 @@ mod tests {
         let temp = Temp::new("staging-remove");
         let secrets = Secrets::new(&temp.base);
         let reference = Secrets::reference_for("work");
-        secrets.write_password(&reference, "hunter2").unwrap();
+        let lock = ProfileLock::acquire(&temp.base).unwrap();
+        secrets
+            .write_password(&lock, &reference, "hunter2")
+            .unwrap();
         let dir = temp.base.join("secrets");
         let file = dir.join("work.json");
         let staging = dir.join("work.json.new");
         fs::write(&staging, "{\"password\": \"leftover\"}").unwrap();
         assert!(file.exists() && staging.exists());
 
-        secrets.remove(&reference).unwrap();
+        secrets.remove(&lock, &reference).unwrap();
         assert!(!file.exists(), "the secret survived its removal");
         assert!(!staging.exists(), "the staging file outlived the account");
     }
@@ -349,7 +376,8 @@ mod tests {
         let staging = dir.join("work.json.new");
         fs::write(&staging, "{\"refresh_token\": \"leftover\"}").unwrap();
 
-        secrets.remove(&reference).unwrap();
+        let lock = ProfileLock::acquire(&temp.base).unwrap();
+        secrets.remove(&lock, &reference).unwrap();
         assert!(!staging.exists(), "the staging file survived the removal");
     }
 
@@ -384,13 +412,16 @@ mod tests {
     fn every_operation_refuses_an_unusable_reference_before_touching_disk() {
         let temp = Temp::new("refuse");
         let secrets = Secrets::new(&temp.base);
+        let lock = ProfileLock::acquire(&temp.base).unwrap();
         for bad in ["", "work.json", "file:../work.json", "file:sub/work.json"] {
             assert!(secrets.read(bad).is_err(), "{bad:?}");
             assert!(
-                secrets.write(bad, &json!({"password": "x"})).is_err(),
+                secrets
+                    .write(&lock, bad, &json!({"password": "x"}))
+                    .is_err(),
                 "{bad:?}"
             );
-            assert!(secrets.remove(bad).is_err(), "{bad:?}");
+            assert!(secrets.remove(&lock, bad).is_err(), "{bad:?}");
             assert!(secrets.password(bad).is_err(), "{bad:?}");
             assert!(secrets.google(bad).is_err(), "{bad:?}");
         }

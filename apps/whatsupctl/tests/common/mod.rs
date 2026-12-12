@@ -147,7 +147,8 @@ pub fn writable(name: &str) -> Account {
 
 /// Seed one account into the profile's accounts file.
 pub fn add_account(profile: &Path, account: &Account) {
-    put_account(profile, account).unwrap();
+    let lock = whatsup_store::ProfileLock::acquire(profile).unwrap();
+    put_account(&lock, account).unwrap();
 }
 
 /// A calendar.

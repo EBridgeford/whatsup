@@ -4,7 +4,9 @@
 
 mod common;
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
 
 const PASSWORD: &str = "hunter2-canary";
 
@@ -447,4 +449,132 @@ fn deleting_the_database_keeps_accounts_access_and_secrets_and_sync_refills_the_
     let again = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
     again.success();
     assert!(again.stdout.contains("upserted=6"), "{}", again.stdout);
+}
+
+/// The audit's reproduction: twelve processes adding at once used to leave one account in
+/// `accounts.json` and twelve secret files, eleven of them orphaned. Each add now holds the
+/// profile lock for its read-modify-write, so every account and exactly its own secret survive;
+/// twelve parallel removes then leave no account and no secret behind.
+#[test]
+fn parallel_adds_and_removes_keep_every_account_and_secret() {
+    const COUNT: usize = 12;
+
+    let temp = common::Temp::new("accounts", "parallel");
+    let profile = temp.profile();
+    // Sorted as strings, the way the accounts file lists them.
+    let mut expected = (1..=COUNT)
+        .map(|index| format!("a{index}"))
+        .collect::<Vec<_>>();
+    expected.sort();
+
+    let mut children = Vec::new();
+    for name in &expected {
+        let mut child = Command::new(common::binary())
+            .arg("--profile")
+            .arg(&profile)
+            .args([
+                "account",
+                "add",
+                "caldav",
+                name,
+                "--url",
+                "https://dav.example.test/",
+                "--user",
+                "u",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"hunter2\n").unwrap();
+        children.push((name.clone(), child));
+    }
+    for (name, child) in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "adding {name} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut names = whatsup_store::load_accounts(&profile)
+        .unwrap()
+        .into_iter()
+        .map(|account| account.name)
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names, expected,
+        "an account was lost between concurrent adds"
+    );
+
+    let secrets = secret_files(&profile);
+    assert_eq!(
+        secrets.len(),
+        COUNT,
+        "the secrets directory holds {secrets:?}"
+    );
+    for name in &expected {
+        assert!(
+            secrets.contains(&format!("{name}.json")),
+            "no secret for {name}: {secrets:?}"
+        );
+    }
+    assert!(
+        !secrets.iter().any(|name| name.ends_with(".new")),
+        "a secret staging file was left: {secrets:?}"
+    );
+    assert!(
+        !profile.join("accounts.json.new").exists(),
+        "the accounts staging file was left behind"
+    );
+
+    // The other half: every remove at once.
+    let mut children = Vec::new();
+    for name in &expected {
+        let child = Command::new(common::binary())
+            .arg("--profile")
+            .arg(&profile)
+            .arg("--now")
+            .arg(common::NOW)
+            .args(["account", "remove", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((name.clone(), child));
+    }
+    for (name, child) in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "removing {name} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        whatsup_store::load_accounts(&profile).unwrap(),
+        Vec::new(),
+        "an account survived its removal"
+    );
+    let secrets = secret_files(&profile);
+    assert!(
+        secrets.is_empty(),
+        "a secret survived its account's removal: {secrets:?}"
+    );
+}
+
+/// The file names directly inside the profile's secrets directory.
+fn secret_files(profile: &std::path::Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(profile.join("secrets"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }

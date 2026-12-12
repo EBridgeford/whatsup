@@ -229,7 +229,8 @@ fn quote(text: &str) -> String {
 /// Read the profile's accounts, in file order.
 ///
 /// A missing file means no accounts. This never creates the profile, the file or anything else,
-/// and it never looks at the database.
+/// and it never looks at the database. It takes no [`ProfileLock`]: every write replaces the
+/// file with an atomic rename, so a reader sees the old list or the new one and nothing between.
 pub fn load_accounts(profile: &Path) -> Result<Vec<Account>, Error> {
     let path = profile.join(ACCOUNTS_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -246,11 +247,64 @@ pub fn load_accounts(profile: &Path) -> Result<Vec<Account>, Error> {
         .map_err(|sentence| Error::Invalid(format!("{}: {sentence}", path.display())))
 }
 
-/// Insert `account` into the profile's accounts, replacing the one of the same name.
+/// Exclusive hold on a profile while its accounts file, grants file or a secret is changed.
+///
+/// The hold is an advisory lock on the profile directory itself, taken by the shell once per
+/// command and passed down by reference. Nothing is created on disk for it and it lives as
+/// long as this value: dropping it releases the lock.
+///
+/// A `flock`-style lock belongs to the open file, so acquiring a second `ProfileLock` for the
+/// same profile in the same thread while holding one deadlocks. Whoever takes one hands it
+/// down; nothing that receives a `&ProfileLock` acquires another.
+#[derive(Debug)]
+pub struct ProfileLock {
+    /// The open profile directory that holds the lock. Closing it releases the lock, so it is
+    /// kept for as long as this value lives.
+    _dir: std::fs::File,
+    /// The profile this hold is on.
+    profile: PathBuf,
+}
+
+impl ProfileLock {
+    /// Creates the profile directory (0700, via the existing `secure_profile_dir`) if needed,
+    /// opens it and blocks until this process holds the exclusive lock. Released on drop.
+    pub fn acquire(profile: &Path) -> Result<ProfileLock, Error> {
+        crate::secure_profile_dir(profile).map_err(|err| {
+            Error::Invalid(format!(
+                "{}: the profile directory could not be created: {err}",
+                profile.display()
+            ))
+        })?;
+        let dir = std::fs::File::open(profile).map_err(|err| {
+            Error::Invalid(format!(
+                "{}: the profile directory could not be opened to lock it: {err}",
+                profile.display()
+            ))
+        })?;
+        dir.lock().map_err(|err| {
+            Error::Invalid(format!(
+                "{}: the profile directory could not be locked: {err}",
+                profile.display()
+            ))
+        })?;
+        Ok(ProfileLock {
+            _dir: dir,
+            profile: profile.to_path_buf(),
+        })
+    }
+
+    /// The profile directory this hold is on.
+    pub fn profile(&self) -> &Path {
+        &self.profile
+    }
+}
+
+/// Insert `account` into the locked profile's accounts, replacing the one of the same name.
 ///
 /// The write is atomic (a fresh file is synced and renamed over the old one), the file is mode
 /// 0600 and the profile directory is created, or is tightened, to 0700.
-pub fn put_account(profile: &Path, account: &Account) -> Result<(), Error> {
+pub fn put_account(lock: &ProfileLock, account: &Account) -> Result<(), Error> {
+    let profile = lock.profile();
     let mut accounts = load_accounts(profile)?;
     match accounts
         .iter_mut()
@@ -262,10 +316,11 @@ pub fn put_account(profile: &Path, account: &Account) -> Result<(), Error> {
     write_accounts(profile, &accounts)
 }
 
-/// Remove the account named `name`, returning what was there.
+/// Remove the account named `name` from the locked profile, returning what was there.
 ///
 /// A name the file does not hold returns `None` and leaves the file untouched.
-pub fn drop_account(profile: &Path, name: &str) -> Result<Option<Account>, Error> {
+pub fn drop_account(lock: &ProfileLock, name: &str) -> Result<Option<Account>, Error> {
+    let profile = lock.profile();
     let mut accounts = load_accounts(profile)?;
     let Some(position) = accounts.iter().position(|account| account.name == name) else {
         return Ok(None);

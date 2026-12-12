@@ -13,6 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use whatsup_store::ProfileLock;
 
 /// The grants file name inside a profile.
 pub const CLIENTS_FILE: &str = "agent-clients.json";
@@ -171,14 +172,19 @@ pub fn revoke(profile: &Path, client: &str) -> Result<(), String> {
 }
 
 /// Rewrites the grants file with `client` granted or removed.
+///
+/// The whole read-modify-write runs under the profile lock, so two commands granting different
+/// clients at once keep both grants.
 fn set_grant(profile: &Path, client: &str, write: bool) -> Result<(), String> {
-    let mut grants = load(profile)?;
+    let lock = ProfileLock::acquire(profile)
+        .map_err(|error| format!("cannot lock {}: {error}", profile.display()))?;
+    let mut grants = load(lock.profile())?;
     if write {
         grants.insert(client.to_owned(), true);
     } else {
         grants.remove(client);
     }
-    write_file(profile, &render_grants(&grants)?)
+    write_file(lock.profile(), &render_grants(&grants)?)
 }
 
 /// Writes the grants file atomically, mode 0600, creating or tightening the profile directory
@@ -384,5 +390,43 @@ mod tests {
         assert!(load(&profile).unwrap().is_empty());
         assert!(permit(&profile, Some("opencode")).is_err());
         assert!(!profile.join("agent-clients.json.new").exists());
+    }
+
+    /// Eight threads granting eight different clients at once. Each grant is a whole
+    /// read-modify-write under the profile lock, so no grant overwrites another's.
+    #[test]
+    fn concurrent_grants_keep_every_client() {
+        const CLIENTS: usize = 8;
+
+        let temp = Temp::new("parallel");
+        let profile = temp.base.join("profile");
+        let mut handles = Vec::new();
+        for index in 0..CLIENTS {
+            let profile = profile.clone();
+            handles.push(std::thread::spawn(move || {
+                set_grant(&profile, &format!("client{index}"), true).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let grants = load(&profile).unwrap();
+        assert_eq!(
+            grants.len(),
+            CLIENTS,
+            "a grant overwrote another: {grants:?}"
+        );
+        for index in 0..CLIENTS {
+            assert_eq!(
+                grants.get(&format!("client{index}")),
+                Some(&true),
+                "client{index} lost its grant: {grants:?}"
+            );
+        }
+        assert!(
+            !profile.join("agent-clients.json.new").exists(),
+            "a staging file survived the grants"
+        );
     }
 }
