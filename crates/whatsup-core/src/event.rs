@@ -132,6 +132,20 @@ pub struct Fetched {
     pub warnings: Vec<String>,
 }
 
+/// What a caller asks to have created upstream: the fields of an [Event] a person chooses.
+///
+/// The time model is the one [Event] uses: epoch seconds UTC, and for an all-day event
+/// `start`/`end` are the UTC midnights of the start date and of the exclusive end date.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NewEvent {
+    pub calendar: String,
+    pub title: String,
+    pub location: String,
+    pub description: String,
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
