@@ -69,15 +69,26 @@ pub fn unescape_text(s: &str) -> String {
 
 /// Encodes a text value for an iCalendar property (the inverse of [`unescape_text`]).
 ///
-/// `\r` is not escaped because the RFC defines no escape for it.
+/// RFC 5545 TEXT allows no raw control characters except HTAB, and a raw CR or LF would end
+/// the content line. So every line break (`\r\n`, a lone `\r` or a lone `\n`) becomes the
+/// escape `\n`, a horizontal tab is kept, and every other control character is dropped.
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
             '\n' => out.push_str("\\n"),
+            '\t' => out.push('\t'),
+            other if other.is_control() => {}
             other => out.push(other),
         }
     }
@@ -484,6 +495,17 @@ mod tests {
         assert_eq!(unescape_text(r"a\\b\;c\,d\né"), "a\\b;c,d\né");
         assert_eq!(unescape_text(r"a\qb"), r"a\qb");
         assert_eq!(unescape_text("trailing\\"), "trailing\\");
+    }
+
+    #[test]
+    fn escaping_turns_line_breaks_into_the_one_escape_and_drops_control_characters() {
+        assert_eq!(escape_text("a\r\nb"), "a\\nb");
+        assert_eq!(escape_text("a\rb"), "a\\nb");
+        assert_eq!(escape_text("a\nb"), "a\\nb");
+        assert_eq!(escape_text("a\r\rb"), "a\\n\\nb");
+        assert_eq!(escape_text("a\tb"), "a\tb");
+        assert_eq!(escape_text("a\u{0}b\u{7f}c\u{85}d\u{9f}e"), "abcde");
+        assert_eq!(escape_text("a\\b;c,d"), "a\\\\b\\;c\\,d");
     }
 
     #[test]

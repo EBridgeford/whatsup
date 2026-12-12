@@ -11,17 +11,24 @@ const QUEUE_422: &str = include_str!("fixtures/caldav/query_422.xml");
 const CALENDARS: &str = include_str!("fixtures/caldav/propfind_calendars.xml");
 const UNEXPANDED: &str = include_str!("fixtures/caldav/resource_unexpanded.ics");
 
-/// A text property value: arbitrary Unicode except CR (the RFC has no escape for it).
-fn text() -> Gen<String> {
-    gens::string().max_len(24).filter(|s| !s.contains('\r'))
+/// Text that survives escaping: no control characters except LF and HTAB, which
+/// [`escape_text`] turns into a `\n` escape or keeps verbatim.
+fn escapable() -> Gen<String> {
+    gens::string()
+        .max_len(24)
+        .filter(|s| !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
 }
 
-/// An event UID: non-empty and not whitespace only.
+/// A text property value: arbitrary Unicode that escaping round-trips.
+fn text() -> Gen<String> {
+    escapable()
+}
+
+/// An event UID: non-empty, not whitespace only, and escaping round-trips it.
 fn uid() -> Gen<String> {
-    gens::string()
-        .min_len(1)
-        .max_len(12)
-        .filter(|s| !s.contains('\r') && !s.trim().is_empty())
+    gens::string().min_len(1).max_len(12).filter(|s| {
+        !s.trim().is_empty() && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    })
 }
 
 /// A logical content line: no CR or LF and no leading space (folds are inserted separately).
@@ -89,11 +96,29 @@ fn folding_then_unfolding_restores_the_logical_lines() {
 
 #[test]
 fn escaping_text_round_trips() {
+    property(
+        gens::string()
+            .max_len(40)
+            .filter(|s| !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')),
+        |_cx, value| {
+            assert_eq!(
+                unescape_text(&escape_text(&value)),
+                value,
+                "escaping {value:?}"
+            );
+        },
+    )
+    .failure_dir("none")
+    .check();
+}
+
+#[test]
+fn escaping_never_leaves_a_control_character_behind() {
     property(gens::string().max_len(40), |_cx, value| {
-        assert_eq!(
-            unescape_text(&escape_text(&value)),
-            value,
-            "escaping {value:?}"
+        let escaped = escape_text(&value);
+        assert!(
+            !escaped.chars().any(|c| c.is_control() && c != '\t'),
+            "escaping {value:?} left a control character in {escaped:?}"
         );
     })
     .failure_dir("none")

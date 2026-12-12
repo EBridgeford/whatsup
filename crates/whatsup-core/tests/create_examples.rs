@@ -364,17 +364,22 @@ fn a_long_non_ascii_title_is_folded_at_seventy_five_octets() {
 }
 
 #[test]
-fn text_with_control_characters_survives_the_ical_round_trip() {
+fn text_with_control_characters_cannot_start_a_property_of_its_own() {
     let mut new = dentist();
-    new.title = "line\rbreak\ttab".to_owned();
+    new.title = "line\rATTENDEE:mailto:x@example.com\u{1b}[31m\ttab".to_owned();
     new.description = "a\\b;c,d\ne".to_owned();
     let text = create::ics(&new, utc("2026-12-01T00:00:00Z"));
+    // No content line begins with the injected property, however the server splits lines.
+    for line in text.split(['\r', '\n']) {
+        assert!(!line.starts_with("ATTENDEE"), "{line:?}");
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+    }
     let (events, warnings) = ical::parse_events(ACCOUNT, &new.calendar, &text, &NoZones);
     assert_eq!(warnings, Vec::<String>::new());
-    assert_eq!(
-        events,
-        vec![as_event(ACCOUNT, &new, &create::event_id(&new))]
-    );
+    // The carriage return reads back as a line break inside the title and the escape is gone.
+    let mut read_back = as_event(ACCOUNT, &new, &create::event_id(&new));
+    read_back.title = "line\nATTENDEE:mailto:x@example.com[31m\ttab".to_owned();
+    assert_eq!(events, vec![read_back]);
 }
 
 fn caldav(calendar: &str) -> CaldavCreate {

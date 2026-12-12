@@ -12,6 +12,9 @@ use whatsup_core::time::days_from_civil;
 const ACCOUNT: &str = "me@example.com";
 
 /// Text that Google JSON and iCalendar both carry: quotes, escapes, commas and non-ASCII.
+///
+/// Control characters other than LF and HTAB are left out: iCalendar escaping turns line
+/// breaks into `\n` and drops the rest, so they would not read back identically.
 fn text() -> Gen<String> {
     gens::one_of([
         gens::constant_from([
@@ -20,7 +23,6 @@ fn text() -> Gen<String> {
             "naïve — dash",
             "🎉 party",
             "line\nbreak",
-            "carriage\rreturn",
             "tab\there",
             "back\\slash",
             "comma, semicolon; equals=",
@@ -29,6 +31,7 @@ fn text() -> Gen<String> {
         .map(str::to_owned),
         gens::string().max_len(24),
     ])
+    .filter(|s| !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
 }
 
 fn calendar() -> Gen<String> {
