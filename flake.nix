@@ -1,5 +1,5 @@
 {
-  description = "whatsup: WhatsApp accounts, calendars and change feeds over a local store, with a CLI, a control CLI and an MCP surface";
+  description = "whatsup: calendar events from upstream accounts in a local store, served over MCP, with a read-only CLI";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
@@ -56,14 +56,14 @@
               unset LIBSQLITE3_SYS_USE_PKG_CONFIG
             '';
 
-            # Printed by --version once the option_env! lands.
+            # Printed by --version.
             env.WHATSUP_REV = self.shortRev or self.dirtyShortRev or "unknown";
 
             # The test suite is the cargo gate, not the package build.
             doCheck = false;
 
             meta = {
-              description = "WhatsApp accounts, calendars and change feeds over a local store";
+              description = "Calendar events from upstream accounts in a local store, served over MCP";
               mainProgram = "whatsup";
               license = lib.licenses.mit;
             };
