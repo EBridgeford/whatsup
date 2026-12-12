@@ -12,7 +12,9 @@ use std::mem;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 
 use crate::event::{Calendar, Fetched, Window};
-use crate::http::{HttpRequest, HttpResponse, Machine, SourceError, Step, percent_decode};
+use crate::http::{
+    HttpRequest, HttpResponse, Machine, SourceError, Step, percent_decode, without_query,
+};
 use crate::ical::{self, ZoneResolver};
 use crate::time::format_ical_utc;
 
@@ -166,10 +168,9 @@ pub fn parse_multistatus(body: &[u8]) -> Result<Vec<DavResponse>, SourceError> {
         .map_err(|err| SourceError::Malformed(format!("the CalDAV answer is not XML: {err}")))?;
     let root = document.root_element();
     if !is_element(&root, DAV, "multistatus") {
-        return Err(SourceError::Malformed(format!(
-            "the CalDAV answer is <{}>, not a DAV multistatus",
-            root.tag_name().name()
-        )));
+        return Err(SourceError::Malformed(
+            "the CalDAV answer is not a DAV multistatus".to_owned(),
+        ));
     }
     let mut out = Vec::new();
     for response in root
@@ -539,7 +540,7 @@ impl CaldavSync {
             }
             _ => Step::Done(Err(SourceError::Malformed(format!(
                 "no current-user-principal in the PROPFIND answer from {}",
-                self.base_url
+                without_query(&self.base_url)
             )))),
         }
     }
@@ -570,7 +571,7 @@ impl CaldavSync {
             }
             _ => Step::Done(Err(SourceError::Malformed(format!(
                 "no calendar-home-set in the PROPFIND answer from {}",
-                self.principal_url
+                without_query(&self.principal_url)
             )))),
         }
     }
@@ -651,7 +652,7 @@ impl CaldavSync {
                     &id,
                     format!(
                         "{}: the server could not expand this resource (too many instances?); skipped",
-                        dav_response.href
+                        without_query(&dav_response.href)
                     ),
                 );
                 continue;
@@ -692,7 +693,7 @@ impl Machine for CaldavSync {
                 State::Principal,
             );
         };
-        let url = self.awaiting.clone();
+        let url = without_query(&self.awaiting).to_owned();
         if response.status == 401 {
             return Step::Done(Err(SourceError::Auth(format!(
                 "{url} rejected the sign-in for {}",

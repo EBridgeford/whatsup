@@ -256,9 +256,7 @@ fn google_statuses_map_to_the_documented_answers() {
         other.1,
         Err(SourceError::Http {
             status: 500,
-            url: format!(
-                "{API}/calendars/family%40group.calendar.google.com/events?sendUpdates=none"
-            ),
+            url: format!("{API}/calendars/family%40group.calendar.google.com/events"),
         })
     );
 
@@ -273,6 +271,27 @@ fn google_statuses_map_to_the_documented_answers() {
         response(200, br#"{"summary":"Dentist"}"#.to_vec()),
     );
     assert!(matches!(no_event.1, Err(SourceError::Malformed(_))));
+}
+
+#[test]
+fn a_failed_google_create_names_the_path_without_its_query() {
+    for status in [401, 500] {
+        let (seen, outcome) = run(
+            GoogleCreate::new(endpoints(), ACCOUNT, "test-token", dentist()),
+            response(status, Vec::new()),
+        );
+        assert!(seen[0].url.contains("sendUpdates=none"), "{seen:?}");
+        let error = outcome.unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("sendUpdates"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{API}/calendars/family%40group.calendar.google.com/events"
+            )),
+            "{text}"
+        );
+    }
 }
 
 fn small_ics() -> String {
@@ -548,6 +567,25 @@ fn caldav_statuses_map_to_the_documented_answers() {
         response(507, Vec::new()),
     );
     assert_eq!(other.1, Err(SourceError::Http { status: 507, url }));
+}
+
+#[test]
+fn a_failed_caldav_create_names_the_path_without_its_query() {
+    for status in [401, 507] {
+        let (seen, outcome) = run(
+            caldav("/dav/calendars/user/me/Default/?SECRETQUERY=1"),
+            response(status, Vec::new()),
+        );
+        assert!(seen[0].url.contains("SECRETQUERY=1"), "{seen:?}");
+        let error = outcome.unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("SECRETQUERY"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+        assert!(
+            text.contains("https://caldav.example.test/dav/calendars/user/me/Default/"),
+            "{text}"
+        );
+    }
 }
 
 #[test]

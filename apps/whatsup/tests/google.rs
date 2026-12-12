@@ -371,6 +371,86 @@ fn google_sign_in_then_sync_mirrors_the_calendar() {
 }
 
 #[test]
+fn a_failure_on_a_paged_events_request_stores_no_query_string() {
+    let temp = common::Temp::new("google", "paged-failure");
+    let fake = common::Fake::start();
+    register_google(&fake);
+    register_token(&fake, 200, TOKEN_ANSWER);
+    let client = client_file(&temp);
+
+    let sign_in = start_sign_in(&temp.profile(), &client, &format!("{}/base", fake.base()));
+    let parameters = query(&sign_in.url);
+    let redirect_uri = param(&parameters, "redirect_uri").to_owned();
+    let state = param(&parameters, "state").to_owned();
+    let page = callback(&redirect_uri, &format!("state={state}&code=test-code"));
+    assert!(page.contains("whatsup is signed in"), "{page}");
+    let (status, _stdout, stderr) = sign_in.finish();
+    assert!(status.success(), "{stderr}");
+
+    // The calendar list pages as usual; the first calendar's events page names a page token,
+    // and the request carrying it is answered 500.
+    fake.reset();
+    register_token(&fake, 200, TOKEN_ANSWER);
+    fake.on(
+        "GET",
+        |target| target.contains("/calendarList?maxResults=250&pageToken="),
+        200,
+        JSON,
+        CALENDARS_PAGE2,
+    );
+    fake.on(
+        "GET",
+        |target| target.contains("/calendarList?"),
+        200,
+        JSON,
+        CALENDARS_PAGE1,
+    );
+    fake.on(
+        "GET",
+        |target| target.contains("/events?") && target.contains("pageToken=SECRETPAGE"),
+        500,
+        "text/plain",
+        "boom",
+    );
+    fake.on(
+        "GET",
+        |target| target.contains("/events?"),
+        200,
+        JSON,
+        r#"{"items":[],"nextPageToken":"SECRETPAGE"}"#,
+    );
+
+    let sync = common::run(&temp.profile(), Some(common::NOW), &["sync"]);
+    sync.failed();
+    assert!(
+        sync.stdout.starts_with("account=work ok=false"),
+        "{}",
+        sync.stdout
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|request| request.target.contains("pageToken=SECRETPAGE")),
+        "the fake never saw the paged request"
+    );
+
+    let reader = Reader::open(&temp.profile()).unwrap();
+    let states = reader.sync_states().unwrap();
+    assert_eq!(states.len(), 1);
+    assert!(!states[0].ok);
+    assert!(
+        states[0].message.contains("answered 500"),
+        "{:?}",
+        states[0].message
+    );
+    for text in [&sync.stderr, &states[0].message] {
+        assert!(!text.contains("pageToken"), "{text}");
+        assert!(!text.contains("SECRETPAGE"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+    }
+}
+
+#[test]
 fn a_callback_with_the_wrong_state_stores_nothing() {
     let temp = common::Temp::new("google", "wrong-state");
     let fake = common::Fake::start();
@@ -441,6 +521,12 @@ fn a_dead_refresh_token_fails_the_sync_and_is_recorded() {
         "{}",
         sync.stderr
     );
+    // The endpoint's own description is not repeated, in the terminal or in the database.
+    assert!(
+        !sync.stderr.contains("Token has been expired or revoked."),
+        "{}",
+        sync.stderr
+    );
 
     let reader = Reader::open(&temp.profile()).unwrap();
     let states = reader.sync_states().unwrap();
@@ -449,6 +535,13 @@ fn a_dead_refresh_token_fails_the_sync_and_is_recorded() {
     assert!(!states[0].ok);
     assert!(
         states[0].message.contains("invalid_grant"),
+        "{:?}",
+        states[0].message
+    );
+    assert!(
+        !states[0]
+            .message
+            .contains("Token has been expired or revoked."),
         "{:?}",
         states[0].message
     );

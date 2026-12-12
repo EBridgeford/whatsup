@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::event::{Calendar, Event, EventKey, Fetched, Response, Status, Window};
 use crate::http::{
     HttpRequest, HttpResponse, Machine, SourceError, Step, percent_decode, percent_encode,
+    without_query,
 };
 use crate::time::{format_rfc3339_utc, parse_date, parse_rfc3339};
 
@@ -140,9 +141,22 @@ pub fn authorize_url(
     format!("{}?{}", ep.auth, query.join("&"))
 }
 
+/// The `error` codes an OAuth 2.0 sign-in redirect may carry, from RFC 6749 section 4.1.2.1.
+const CALLBACK_ERRORS: [&str; 7] = [
+    "invalid_request",
+    "unauthorized_client",
+    "access_denied",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+];
+
 /// Reads the loopback redirect target (`/?state=..&code=..`) and returns the code.
 ///
-/// An `error=` parameter or a state mismatch is reported as `SourceError::Auth`.
+/// An `error=` parameter or a state mismatch is reported as `SourceError::Auth`. Only a
+/// code from RFC 6749 section 4.1.2.1 is echoed; the redirect's own `error_description` is
+/// never read, because the page that sends it controls the words.
 pub fn parse_callback(target: &str, expected_state: &str) -> Result<String, SourceError> {
     let Some((_path, query)) = target.split_once('?') else {
         return Err(SourceError::Auth(
@@ -152,7 +166,6 @@ pub fn parse_callback(target: &str, expected_state: &str) -> Result<String, Sour
     let mut state: Option<String> = None;
     let mut code: Option<String> = None;
     let mut error: Option<String> = None;
-    let mut description: Option<String> = None;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -166,16 +179,15 @@ pub fn parse_callback(target: &str, expected_state: &str) -> Result<String, Sour
             "state" if state.is_none() => state = Some(value),
             "code" if code.is_none() => code = Some(value),
             "error" if error.is_none() => error = Some(value),
-            "error_description" if description.is_none() => description = Some(value),
             _ => {}
         }
     }
     if let Some(error) = error {
-        let detail = match description {
-            Some(text) if !text.is_empty() => format!("{error}: {text}"),
-            _ => error,
+        let sentence = match CALLBACK_ERRORS.iter().find(|code| **code == error) {
+            Some(code) => format!("the browser reported {code}"),
+            None => "the browser reported an unknown error".to_owned(),
         };
-        return Err(SourceError::Auth(format!("the browser reported {detail}")));
+        return Err(SourceError::Auth(sentence));
     }
     let Some(state) = state else {
         return Err(SourceError::Auth(
@@ -263,36 +275,40 @@ fn expires_in(value: Option<&Value>) -> i64 {
     }
 }
 
+/// The `error` codes an OAuth 2.0 token endpoint may return, from RFC 6749 section 5.2.
+const TOKEN_ERRORS: [&str; 5] = [
+    "invalid_request",
+    "invalid_client",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+];
+
 /// Reads the token endpoint's answer. A non-2xx answer whose `error` is `invalid_grant` means
 /// the refresh token is dead (`SourceError::Auth`); any other non-2xx answer is malformed.
+///
+/// The endpoint's own words, `error_description` above all, never reach the sentence: a
+/// person is told the status and one of the fixed RFC 6749 codes, nothing upstream wrote.
 pub fn parse_token_response(resp: &HttpResponse) -> Result<Token, SourceError> {
     let value: Value = match serde_json::from_slice(&resp.body) {
         Ok(value) => value,
-        Err(error) => {
+        Err(_) => {
             return Err(SourceError::Malformed(format!(
-                "the token endpoint answered {} with unreadable JSON: {error}",
+                "the token endpoint answered {} with unreadable JSON",
                 resp.status
             )));
         }
     };
     if !(200..300).contains(&resp.status) {
         let error = value.get("error").and_then(Value::as_str).unwrap_or("");
-        let description = value
-            .get("error_description")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         if error == "invalid_grant" {
-            let detail = if description.is_empty() {
-                "invalid_grant".to_owned()
-            } else {
-                format!("invalid_grant: {description}")
-            };
-            return Err(SourceError::Auth(detail));
+            return Err(SourceError::Auth(
+                "Google no longer accepts this account's sign-in (invalid_grant)".to_owned(),
+            ));
         }
-        let detail = if error.is_empty() {
-            format!("the token endpoint answered {}", resp.status)
-        } else {
-            format!("the token endpoint answered {}: {error}", resp.status)
+        let detail = match TOKEN_ERRORS.iter().find(|code| **code == error) {
+            Some(code) => format!("the token endpoint answered {}: {code}", resp.status),
+            None => format!("the token endpoint answered {}", resp.status),
         };
         return Err(SourceError::Malformed(detail));
     }
@@ -619,14 +635,14 @@ impl GoogleSync {
     fn unauthorized(&self) -> Step<Fetched> {
         Step::Done(Err(SourceError::Auth(format!(
             "Google rejected the access token (401 on {})",
-            self.last_url
+            without_query(&self.last_url)
         ))))
     }
 
     fn http_error(&self, status: u16) -> Step<Fetched> {
         Step::Done(Err(SourceError::Http {
             status,
-            url: self.last_url.clone(),
+            url: without_query(&self.last_url).to_owned(),
         }))
     }
 
@@ -832,9 +848,29 @@ mod tests {
                 "s"
             ),
             Err(SourceError::Auth(
-                "the browser reported access_denied: Denied by user".to_owned()
+                "the browser reported access_denied".to_owned()
             ))
         );
+        assert_eq!(
+            parse_callback("/?error=invalid_scope", "s"),
+            Err(SourceError::Auth(
+                "the browser reported invalid_scope".to_owned()
+            ))
+        );
+        // A code outside RFC 6749's set, and its description, are not echoed.
+        let error = parse_callback(
+            "/?error=MARKER-CODE&error_description=MARKER-DESCRIPTION",
+            "s",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SourceError::Auth("the browser reported an unknown error".to_owned())
+        );
+        assert!(!error.to_string().contains("MARKER"), "{error}");
+        // A description on its own is never echoed either.
+        let error = parse_callback("/?error_description=MARKER-DESCRIPTION", "s").unwrap_err();
+        assert!(!error.to_string().contains("MARKER"), "{error}");
     }
 
     #[test]
@@ -916,24 +952,71 @@ mod tests {
         assert_eq!(
             parse_token_response(&dead),
             Err(SourceError::Auth(
-                "invalid_grant: Token has been expired or revoked.".to_owned()
+                "Google no longer accepts this account's sign-in (invalid_grant)".to_owned()
             ))
         );
         let broken = response(400, r#"{"error":"invalid_client"}"#);
-        assert!(matches!(
+        assert_eq!(
             parse_token_response(&broken),
-            Err(SourceError::Malformed(_))
-        ));
+            Err(SourceError::Malformed(
+                "the token endpoint answered 400: invalid_client".to_owned()
+            ))
+        );
+        let unknown = response(
+            400,
+            r#"{"error":"MARKER-CODE","error_description":"MARKER-DESCRIPTION"}"#,
+        );
+        assert_eq!(
+            parse_token_response(&unknown),
+            Err(SourceError::Malformed(
+                "the token endpoint answered 400".to_owned()
+            ))
+        );
+        let unnamed = response(400, r#"{"error_description":"MARKER-DESCRIPTION"}"#);
+        assert_eq!(
+            parse_token_response(&unnamed),
+            Err(SourceError::Malformed(
+                "the token endpoint answered 400".to_owned()
+            ))
+        );
         let no_token = response(200, r#"{"expires_in":10}"#);
         assert!(matches!(
             parse_token_response(&no_token),
             Err(SourceError::Malformed(_))
         ));
         let not_json = response(502, "<html>bad gateway</html>");
-        assert!(matches!(
+        assert_eq!(
             parse_token_response(&not_json),
-            Err(SourceError::Malformed(_))
-        ));
+            Err(SourceError::Malformed(
+                "the token endpoint answered 502 with unreadable JSON".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn token_failures_never_repeat_upstream_text() {
+        let dead = response(
+            400,
+            r#"{"error":"invalid_grant","error_description":"echoed MARKER-1"}"#,
+        );
+        let error = parse_token_response(&dead).unwrap_err();
+        assert_eq!(
+            error,
+            SourceError::Auth(
+                "Google no longer accepts this account's sign-in (invalid_grant)".to_owned()
+            )
+        );
+        assert!(!error.to_string().contains("MARKER"), "{error}");
+
+        let other = response(
+            400,
+            r#"{"error":"MARKER-2 run this command","error_description":"MARKER-3"}"#,
+        );
+        let error = parse_token_response(&other).unwrap_err();
+        assert!(matches!(error, SourceError::Malformed(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("400"), "{text}");
     }
 
     #[test]

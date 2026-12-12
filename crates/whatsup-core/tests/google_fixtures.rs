@@ -267,6 +267,58 @@ fn google_sync_walks_two_calendar_pages_and_two_event_pages_then_lists_its_404_c
     );
 }
 
+/// Drives a sync to an event page that carries `pageToken=SECRETPAGE`, answered `status`.
+fn a_failure_on_a_paged_event_request(status: u16) -> (Vec<HttpRequest>, SourceError) {
+    let mut script = [
+        ok(r#"{"items":[{"id":"me@example.com"}]}"#),
+        ok(r#"{"items":[],"nextPageToken":"SECRETPAGE"}"#),
+        HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+    ]
+    .into_iter();
+    let mut machine = GoogleSync::new(endpoints(), ACCOUNT, "test-token", window());
+    let mut seen: Vec<HttpRequest> = Vec::new();
+    let outcome = http::drive(&mut machine, &mut |request| {
+        seen.push(request);
+        script.next().ok_or_else(|| {
+            SourceError::Transport("the machine asked for more answers than scripted".to_owned())
+        })
+    });
+    (seen, outcome.unwrap_err())
+}
+
+#[test]
+fn google_sync_failures_name_the_path_and_never_the_page_token() {
+    for (status, auth) in [(401, true), (500, false)] {
+        let (seen, error) = a_failure_on_a_paged_event_request(status);
+        assert!(
+            seen.last().unwrap().url.contains("pageToken=SECRETPAGE"),
+            "{seen:?}"
+        );
+        if auth {
+            assert!(matches!(&error, SourceError::Auth(_)), "{error:?}");
+        } else {
+            assert_eq!(
+                error,
+                SourceError::Http {
+                    status,
+                    url: format!("{API}/calendars/me%40example.com/events"),
+                }
+            );
+        }
+        let text = error.to_string();
+        assert!(!text.contains("SECRETPAGE"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+        assert!(
+            text.contains(&format!("{API}/calendars/me%40example.com/events")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn google_sync_reports_a_401_as_an_auth_error() {
     let mut machine = GoogleSync::new(endpoints(), ACCOUNT, "test-token", window());

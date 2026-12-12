@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use whatsup_core::http::{HttpRequest, HttpResponse, SourceError};
+use whatsup_core::http::{HttpRequest, HttpResponse, SourceError, without_query};
 
 /// How long a connection attempt may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -86,7 +86,10 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
         return Err(SourceError::Transport(refusal));
     }
     let uri = request.url.parse::<ureq::http::Uri>().map_err(|error| {
-        SourceError::Transport(format!("not a usable URL {:?}: {error}", request.url))
+        SourceError::Transport(format!(
+            "not a usable URL {:?}: {error}",
+            without_query(&request.url)
+        ))
     })?;
     let mut builder = ureq::http::Request::builder()
         .method(request.method.as_str())
@@ -100,9 +103,9 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
             request.method
         ))
     })?;
-    let mut response = agent()
-        .run(outgoing)
-        .map_err(|error| SourceError::Transport(format!("{}: {error}", request.url)))?;
+    let mut response = agent().run(outgoing).map_err(|error| {
+        SourceError::Transport(format!("{}: {error}", without_query(&request.url)))
+    })?;
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -119,7 +122,9 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
         .with_config()
         .limit(MAX_BODY)
         .read_to_vec()
-        .map_err(|error| SourceError::Transport(format!("{}: {error}", request.url)))?;
+        .map_err(|error| {
+            SourceError::Transport(format!("{}: {error}", without_query(&request.url)))
+        })?;
     Ok(HttpResponse {
         status,
         headers,
@@ -131,7 +136,31 @@ pub fn send(request: HttpRequest) -> Result<HttpResponse, SourceError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::url_refusal;
+    use super::{send, url_refusal};
+    use whatsup_core::http::HttpRequest;
+
+    #[test]
+    fn a_transport_error_names_the_url_without_its_query() {
+        // A listener that is dropped again leaves a port this machine refuses at once.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{port}/dav?SECRETQUERY=1#SECRETFRAGMENT"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let error = send(request).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("http://127.0.0.1:{port}/dav")),
+            "{text}"
+        );
+        assert!(!text.contains("SECRETQUERY"), "{text}");
+        assert!(!text.contains("SECRETFRAGMENT"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+    }
 
     #[test]
     fn https_and_this_machines_plain_http_are_accepted() {

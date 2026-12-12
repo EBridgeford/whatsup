@@ -608,6 +608,47 @@ fn absolute_same_origin_hrefs_still_work() {
 }
 
 #[test]
+fn caldav_failures_name_the_path_and_never_the_query() {
+    // The account URL itself carries a query; a 500 on the first PROPFIND keeps the path.
+    let base = "https://caldav.example.com/dav/?SECRETQUERY=1";
+    let mut machine = CaldavSync::new(base, ACCOUNT, USER, PASSWORD, december(), Box::new(NoZones));
+    let mut requests = Vec::new();
+    let outcome = http::drive(&mut machine, &mut |request| {
+        requests.push(request);
+        Ok(answer(500, ""))
+    });
+    assert!(requests[0].url.contains("SECRETQUERY=1"), "{requests:?}");
+    let error = outcome.unwrap_err();
+    assert_eq!(
+        error,
+        SourceError::Http {
+            status: 500,
+            url: "https://caldav.example.com/dav/".to_owned(),
+        }
+    );
+    let text = error.to_string();
+    assert!(!text.contains("SECRETQUERY"), "{text}");
+    assert!(!text.contains('?'), "{text}");
+
+    // A calendar href that carries a query is answered 401: the sentence names the path.
+    let calendars = CALENDARS.replace("/Default/", "/Default/?SECRETQUERY=1");
+    let answers = vec![
+        answer(207, PRINCIPAL),
+        answer(207, HOME),
+        answer(207, &calendars),
+        answer(401, ""),
+    ];
+    let (output, requests) = run_script(answers);
+    assert!(requests[3].url.contains("SECRETQUERY=1"), "{requests:?}");
+    let error = output.unwrap_err();
+    assert!(matches!(&error, SourceError::Auth(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(!text.contains("SECRETQUERY"), "{text}");
+    assert!(!text.contains('?'), "{text}");
+    assert!(text.contains(DEFAULT_ID), "{text}");
+}
+
+#[test]
 fn a_machine_that_was_never_started_does_not_panic() {
     let mut machine = CaldavSync::new(BASE, ACCOUNT, USER, PASSWORD, december(), Box::new(NoZones));
     assert!(matches!(

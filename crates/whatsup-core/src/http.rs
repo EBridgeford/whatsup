@@ -133,6 +133,17 @@ pub fn drive<M: Machine>(
     }
 }
 
+/// `url` up to, not including, its first `?` or `#`.
+///
+/// Error sentences keep the path, which is what identifies the request, and drop the query
+/// and fragment, which can carry page tokens and other upstream values.
+pub fn without_query(url: &str) -> &str {
+    match url.find(['?', '#']) {
+        Some(at) => url.get(..at).unwrap_or(url),
+        None => url,
+    }
+}
+
 fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
@@ -343,6 +354,29 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn without_query_keeps_the_path_and_drops_the_rest() {
+        assert_eq!(
+            without_query("https://example.test/a/b"),
+            "https://example.test/a/b"
+        );
+        assert_eq!(
+            without_query("https://example.test/a/b?pageToken=SECRET"),
+            "https://example.test/a/b"
+        );
+        assert_eq!(
+            without_query("https://example.test/a/b#fragment"),
+            "https://example.test/a/b"
+        );
+        assert_eq!(
+            without_query("https://example.test/a/b?query=1#fragment"),
+            "https://example.test/a/b"
+        );
+        assert_eq!(without_query(""), "");
+        assert_eq!(without_query("?query"), "");
+        assert_eq!(without_query("#fragment"), "");
     }
 
     #[test]

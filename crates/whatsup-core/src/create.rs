@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use crate::caldav::{basic_auth, off_origin_sentence, resolve_href, same_origin};
 use crate::event::{Event, EventKey, NewEvent, Response, Status};
 use crate::google::{self, GoogleEndpoints};
-use crate::http::{HttpRequest, HttpResponse, Machine, SourceError, Step, percent_encode};
+use crate::http::{
+    HttpRequest, HttpResponse, Machine, SourceError, Step, percent_encode, without_query,
+};
 use crate::ical::escape_text;
 use crate::time::{format_date, format_ical_utc, format_rfc3339_utc};
 
@@ -165,7 +167,8 @@ impl GoogleCreate {
     }
 
     fn answer(&self, response: HttpResponse) -> Result<Created, SourceError> {
-        let url = self.url();
+        let full = self.url();
+        let url = without_query(&full);
         match response.status {
             401 => Err(SourceError::Auth(format!(
                 "Google rejected the access token (401 on {url})"
@@ -188,7 +191,10 @@ impl GoogleCreate {
                     )),
                 }
             }
-            status => Err(SourceError::Http { status, url }),
+            status => Err(SourceError::Http {
+                status,
+                url: url.to_owned(),
+            }),
         }
     }
 }
@@ -329,7 +335,8 @@ impl CaldavCreate {
         match response.status {
             401 => Err(SourceError::Auth(format!(
                 "the CalDAV server rejected the sign-in for {} (401 on {})",
-                self.account, self.url
+                self.account,
+                without_query(&self.url)
             ))),
             403 => Err(SourceError::Refused(
                 "The CalDAV server refused the create (403): you may not write to this calendar."
@@ -348,7 +355,7 @@ impl CaldavCreate {
             ))),
             status => Err(SourceError::Http {
                 status,
-                url: self.url.clone(),
+                url: without_query(&self.url).to_owned(),
             }),
         }
     }

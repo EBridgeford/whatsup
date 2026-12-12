@@ -416,6 +416,40 @@ fn google_sync_visits_every_calendar_page_and_event_page_in_order() {
     .check();
 }
 
+/// A token endpoint failure says the status and, at most, a fixed RFC 6749 code: no value
+/// that came from the endpoint. Both strings carry a marker nobody's fixed code can be.
+#[test]
+fn token_endpoint_failures_never_repeat_upstream_text() {
+    let body_gen = gens::tuple((
+        gens::i64_range(400..=599),
+        gens::string().max_len(24),
+        gens::string().max_len(24),
+    ));
+    property(body_gen, |_cx, (status, error, description)| {
+        let status = u16::try_from(status).unwrap();
+        let error = format!("MARKER-{error}");
+        let description = format!("MARKER-{description}");
+        let body = serde_json::to_vec(&json!({
+            "error": error,
+            "error_description": description,
+        }))
+        .unwrap();
+        let outcome = google::parse_token_response(&HttpResponse {
+            status,
+            headers: Vec::new(),
+            body,
+        });
+        let failure = outcome.expect_err("a non-2xx answer is never a token");
+        let text = failure.to_string();
+        assert!(!text.contains("MARKER-"), "{status}: {text}");
+        assert!(!text.contains(&error), "{status}: {text}");
+        assert!(!text.contains(&description), "{status}: {text}");
+        assert!(text.contains(&status.to_string()), "{status}: {text}");
+    })
+    .failure_dir("none")
+    .check();
+}
+
 /// All events are generated from real dates, so the all-day encoding always round-trips.
 fn is_valid_date_epoch(epoch: i64) -> bool {
     let days = epoch.div_euclid(86_400);
