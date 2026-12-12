@@ -1,3 +1,16 @@
 /target
 /result
 .tear-failures/
+
+# Never commit a profile, a secret or a Google client download left in the checkout.
+/secrets/
+/accounts.json
+/accounts.json.new
+/agent-clients.json
+/agent-clients.json.new
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+client_secret*.json
+.env
+.env.*
